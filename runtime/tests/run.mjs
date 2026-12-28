@@ -92,6 +92,7 @@ async function startMockRokuServers(expectedUser, expectedPass) {
   const nonce = "rokukitmocknonce12345";
   const received = {
     keypresses: [],
+    rawKeyPaths: [],
     launches: [],
     installedBytes: 0,
     packagedAppName: "",
@@ -123,7 +124,12 @@ async function startMockRokuServers(expectedUser, expectedPass) {
           [
             '<?xml version="1.0" encoding="UTF-8"?>',
             "<device-info>",
-            "  <friendly-device-name>Mock Roku Stick 4K</friendly-device-name>",
+            "  <friendly-device-name>PRIVATE_FRIENDLY_NAME_XYZ</friendly-device-name>",
+            "  <friendly-model-name>Roku Streaming Stick 4K</friendly-model-name>",
+            "  <user-device-name>PRIVATE_USER_DEVICE_NAME_XYZ</user-device-name>",
+            "  <udn>PRIVATE_UDN_29380000-0000-1000-8000-000000000000</udn>",
+            "  <wifi-mac>de:ad:be:ef:00:01</wifi-mac>",
+            "  <ethernet-mac>de:ad:be:ef:00:02</ethernet-mac>",
             "  <model-name>Roku Streaming Stick 4K</model-name>",
             "  <model-number>3820X</model-number>",
             "  <serial-number>SENSITIVE_SERIAL_998877</serial-number>",
@@ -141,6 +147,7 @@ async function startMockRokuServers(expectedUser, expectedPass) {
 
       if (req.method === "POST" && url.startsWith("/keypress/")) {
         received.keypresses.push(decodeURIComponent(url.slice("/keypress/".length)));
+        received.rawKeyPaths.push(url);
         res.writeHead(200);
         res.end("");
         return;
@@ -233,10 +240,11 @@ async function startMockRokuServers(expectedUser, expectedPass) {
   };
 }
 
-async function runMcpSession(requests) {
+async function runMcpSession(requests, envExtra = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [CLI_PATH, "mcp"], {
       stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, ...envExtra },
     });
     let stdout = "";
     let stderr = "";
@@ -252,6 +260,525 @@ async function runMcpSession(requests) {
     }
     child.stdin.end();
   });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cross-model red-team round 2 regression tests (SSRF, DNS rebinding, Digest, ECP, Telnet, privacy,
+// junction escapes, corrupt assets, runaway BrightScript, simulator injection, MCP framing/roots).
+// ---------------------------------------------------------------------------------------------
+function makeFakeZip() {
+  // Minimal bytes with a valid local-file-header signature (PK\x03\x04)
+  return Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(64, 1)]);
+}
+
+function digestHex(algo, s) {
+  return crypto.createHash(algo === "SHA-256" || algo === "SHA-256-sess" ? "sha256" : "md5").update(s, "utf8").digest("hex");
+}
+
+function parseDigestParamsStrict(header) {
+  // Independent RFC 7616 parser (handles quoted-string escapes)
+  const out = {};
+  const text = header.replace(/^Digest\s+/i, "");
+  const re = /([a-zA-Z0-9_-]+)=(?:"((?:[^"\\]|\\.)*)"|([^,\s]*))/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    out[m[1].toLowerCase()] = m[2] !== undefined ? m[2].replace(/\\(.)/g, "$1") : m[3];
+  }
+  return out;
+}
+
+async function startDigestVariantServer(opts) {
+  const seen = { cnonces: [], authHeaders: [], requests: 0 };
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      seen.requests++;
+      const auth = req.headers.authorization;
+      if (auth) seen.authHeaders.push(auth);
+      let ok = false;
+      if (auth && auth.startsWith("Digest ")) {
+        const p = parseDigestParamsStrict(auth);
+        const algo = opts.algorithm || "MD5";
+        const ha1 = digestHex(algo, `${p.username}:${opts.realm}:${opts.password}`);
+        const ha2 = digestHex(algo, `${req.method}:${p.uri}`);
+        const expected = opts.qop
+          ? digestHex(algo, `${ha1}:${opts.nonce}:${p.nc}:${p.cnonce}:${p.qop}:${ha2}`)
+          : digestHex(algo, `${ha1}:${opts.nonce}:${ha2}`);
+        if (p.cnonce) seen.cnonces.push(p.cnonce);
+        ok =
+          p.response === expected &&
+          p.realm === opts.realm &&
+          p.nonce === opts.nonce &&
+          (opts.opaque === undefined || p.opaque === opts.opaque) &&
+          (!opts.algorithm || String(p.algorithm).toUpperCase() === opts.algorithm.toUpperCase());
+      }
+      if (!ok) {
+        const esc = (v) => v.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+        const digest =
+          `Digest realm="${esc(opts.realm)}", nonce="${esc(opts.nonce)}"` +
+          (opts.qop ? `, qop="${opts.qop}"` : "") +
+          (opts.algorithm ? `, algorithm=${opts.algorithm}` : "") +
+          (opts.opaque !== undefined ? `, opaque="${esc(opts.opaque)}"` : "");
+        res.setHeader("WWW-Authenticate", opts.basicFirst ? ['Basic realm="legacy"', digest] : [digest]);
+        res.writeHead(401);
+        res.end("Unauthorized");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end("<html>Install Success</html>");
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return { port: server.address().port, seen, close: () => new Promise((r) => server.close(r)) };
+}
+
+function makeLoopChannel(dir, logic) {
+  fs.mkdirSync(path.join(dir, "source"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "manifest"), "title=Loop Channel\nmajor_version=1\nminor_version=0\nbuild_version=1\n");
+  fs.writeFileSync(path.join(dir, "source", "main.brs"), "sub Main()\nend sub\n");
+  fs.writeFileSync(path.join(dir, "source", "Nav.brs"), logic);
+}
+
+async function redTeamRound2Tests({ tmpRoot, mock, mockPassword }) {
+  await test("security: IPv6 / encoded IPv4 literal SSRF bypasses are rejected", async () => {
+    for (const bad of [
+      "fc::1",
+      "fd::1",
+      "fe80::1",
+      "::",
+      "::ffff:169.254.169.254",
+      "::ffff:8.8.8.8",
+      "::ffff:a9fe:a9fe",
+      "64:ff9b::a9fe:a9fe",
+      "0.0.0.0",
+      "0x7f000001",
+      "2852039166",
+      "0177.0.0.1",
+      "010.0.0.1",
+      "127.1",
+      "fe80::1%25eth0",
+      "[fd00::1]",
+      "192.168.1.5\r\nHost: evil",
+    ]) {
+      assert.throws(() => runtime.validateLanHost(bad), undefined, `should reject ${JSON.stringify(bad)}`);
+    }
+    assert.equal(runtime.validateLanHost("fd12:3456::1"), "fd12:3456::1");
+    assert.equal(runtime.validateLanHost("fc00::5"), "fc00::5");
+    assert.equal(runtime.validateLanHost("::ffff:192.168.1.5"), "192.168.1.5");
+    assert.equal(runtime.validateLanHost("::ffff:c0a8:105"), "192.168.1.5");
+    assert.equal(runtime.validateLanHost("Living-Room.local"), "living-room.local");
+  });
+
+  await test("security: DNS rebinding — *.local resolving to metadata/public IPs is refused, LAN result is pinned", async () => {
+    const fake = (answers) => async () => answers;
+    await assert.rejects(
+      runtime.resolveLanHost("roku-tv.local", fake([{ address: "169.254.169.254", family: 4 }])),
+      /non-LAN|rebinding/i
+    );
+    await assert.rejects(
+      runtime.resolveLanHost("roku-tv.local", fake([{ address: "192.168.1.20", family: 4 }, { address: "93.184.216.34", family: 4 }])),
+      /non-LAN|rebinding/i
+    );
+    await assert.rejects(runtime.resolveLanHost("roku-tv.local", fake([{ address: "fe80::1", family: 6 }])), /non-LAN/i);
+    await assert.rejects(runtime.resolveLanHost("roku-tv.local", fake([])), /resolve/i);
+    assert.equal(await runtime.resolveLanHost("roku-tv.local", fake([{ address: "192.168.1.20", family: 4 }])), "192.168.1.20");
+    assert.equal(
+      await runtime.resolveLanHost("roku-tv.local", fake([{ address: "::ffff:10.0.0.9", family: 6 }])),
+      "10.0.0.9"
+    );
+    assert.equal(await runtime.resolveLanHost("10.1.2.3"), "10.1.2.3");
+  });
+
+  await test("device: HTTP 302 redirect to a metadata/internal URL is never followed", async () => {
+    let targetHits = 0;
+    const target = http.createServer((req, res) => {
+      targetHits++;
+      res.end("<device-info><model-name>LEAK</model-name></device-info>");
+    });
+    await new Promise((r) => target.listen(0, "127.0.0.1", r));
+    const redirector = http.createServer((req, res) => {
+      res.writeHead(302, { Location: `http://127.0.0.1:${target.address().port}/latest/meta-data/` });
+      res.end();
+    });
+    await new Promise((r) => redirector.listen(0, "127.0.0.1", r));
+    try {
+      const info = await runtime.getDeviceInfo("127.0.0.1", redirector.address().port);
+      assert.equal(info.ok, false);
+      assert.match(info.error, /HTTP 302/);
+      const kp = await runtime.sendDeviceKeypress("127.0.0.1", "Home", redirector.address().port);
+      assert.equal(kp.ok, false);
+      assert.equal(targetHits, 0, "redirect target must never be contacted");
+    } finally {
+      await new Promise((r) => redirector.close(r));
+      await new Promise((r) => target.close(r));
+    }
+  });
+
+  await test("device: HTTP Digest — SHA-256 + escaped realm + multiple WWW-Authenticate + opaque, random cnonce", async () => {
+    const zip = path.join(tmpRoot, "fake-digest.zip");
+    fs.writeFileSync(zip, makeFakeZip());
+    const srv = await startDigestVariantServer({
+      realm: 'roku "dev" \\ realm, with comma',
+      nonce: "n0nce-\"quoted\"",
+      qop: "auth,auth-int",
+      algorithm: "SHA-256",
+      opaque: "op,aque",
+      password: "Sha256Pass!",
+      basicFirst: true,
+    });
+    try {
+      for (let i = 0; i < 2; i++) {
+        const res = await runtime.installChannelOnDevice({ host: "127.0.0.1", port: srv.port, zipPath: zip, password: "Sha256Pass!" });
+        assert.equal(res.ok, true, JSON.stringify(res));
+      }
+      assert.equal(srv.seen.cnonces.length, 2);
+      assert.notEqual(srv.seen.cnonces[0], srv.seen.cnonces[1], "cnonce must be random per request");
+      assert.match(srv.seen.cnonces[0], /^[0-9a-f]{32}$/);
+      for (const h of srv.seen.authHeaders) {
+        assert.ok(!h.includes("Sha256Pass!"), "password must never be sent in cleartext");
+        assert.match(h, /algorithm=SHA-256/);
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  await test("device: HTTP Digest — legacy MD5 without qop works; wrong password fails without leaking it", async () => {
+    const zip = path.join(tmpRoot, "fake-digest2.zip");
+    fs.writeFileSync(zip, makeFakeZip());
+    const srv = await startDigestVariantServer({ realm: "rokudev", nonce: "legacy-nonce", password: "Md5Pass#1" });
+    try {
+      const good = await runtime.installChannelOnDevice({ host: "127.0.0.1", port: srv.port, zipPath: zip, password: "Md5Pass#1" });
+      assert.equal(good.ok, true, JSON.stringify(good));
+      assert.ok(!srv.seen.authHeaders.at(-1).includes("qop="), "no qop must be sent when the server offers none");
+      const bad = await runtime.installChannelOnDevice({ host: "127.0.0.1", port: srv.port, zipPath: zip, password: "WrongPass_SECRET_42" });
+      assert.equal(bad.ok, false);
+      assert.match(bad.error, /401|credentials/i);
+      assert.ok(!JSON.stringify(bad).includes("WrongPass_SECRET_42"), "password must never appear in results");
+      const notZip = path.join(tmpRoot, "not-a-zip.zip");
+      fs.writeFileSync(notZip, "plain text");
+      const rejected = await runtime.installChannelOnDevice({ host: "127.0.0.1", port: srv.port, zipPath: notZip, password: "x1" });
+      assert.equal(rejected.ok, false);
+      assert.match(rejected.error, /not a valid zip/i);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  await test("device: ECP Lit_ keys are encoded exactly once; traversal / CRLF / encoded-path keys are rejected", async () => {
+    const before = mock.received.rawKeyPaths.length;
+    const okSlash = await runtime.sendDeviceKeypress("127.0.0.1", "Lit_%2F", mock.httpPort);
+    assert.equal(okSlash.ok, true, JSON.stringify(okSlash));
+    const okA = await runtime.sendDeviceKeypress("127.0.0.1", "Lit_a", mock.httpPort);
+    assert.equal(okA.ok, true);
+    assert.deepEqual(mock.received.rawKeyPaths.slice(before), ["/keypress/Lit_%2F", "/keypress/Lit_a"]);
+    for (const bad of ["Lit_../x", "Lit_..", "Lit_ab", "Home\r\nX-Evil: 1", "../../plugin_install", "%2e%2e%2f", "Lit_%2", "Lit_/", "Select/../launch/12"]) {
+      const r = await runtime.sendDeviceKeypress("127.0.0.1", bad, mock.httpPort);
+      assert.equal(r.ok, false, `should reject key ${JSON.stringify(bad)}`);
+    }
+    assert.equal(mock.received.rawKeyPaths.length, before + 2, "rejected keys must never reach the device");
+  });
+
+  await test("device: Telnet flood without newlines stays bounded and the socket is destroyed", async () => {
+    let closedByClient = false;
+    const flood = net.createServer((socket) => {
+      socket.on("close", () => (closedByClient = true));
+      socket.on("error", () => {});
+      const blob = Buffer.alloc(64 * 1024, 0x41);
+      const pump = () => {
+        while (socket.writable && socket.write(blob)) {
+          /* keep writing */
+        }
+      };
+      socket.on("drain", pump);
+      pump();
+    });
+    await new Promise((r) => flood.listen(0, "127.0.0.1", r));
+    try {
+      const started = Date.now();
+      const res = await runtime.readDeviceTelnetLogs({ host: "127.0.0.1", port: flood.address().port, durationMs: 5000, maxBytes: 65536 });
+      assert.equal(res.ok, true);
+      assert.equal(res.truncated, true);
+      assert.ok(Date.now() - started < 4000, "must stop at the byte cap, not the duration");
+      assert.ok(res.lines.join("").length <= 65536);
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(closedByClient, true, "client socket must be destroyed");
+    } finally {
+      await new Promise((r) => flood.close(r));
+    }
+  });
+
+  await test("check: privacy scanner catches escaped/forward-slash Windows paths, /Users, /home, tokens, keys, .env", async () => {
+    const leakDir = path.join(tmpRoot, "privacy-variants");
+    fs.mkdirSync(path.join(leakDir, "source", "bin"), { recursive: true });
+    const W = "C:" + "\\\\" + "Users" + "\\\\" + "someone" + "\\\\" + "proj";
+    fs.writeFileSync(path.join(leakDir, "config.json"), `{"path": "${W}"}\n`);
+    fs.writeFileSync(path.join(leakDir, "source", "a.brs"), 'p = "C:/Users/someone/dev"\n');
+    fs.writeFileSync(path.join(leakDir, "source", "b.brs"), 'p = "/Users/someone"\n');
+    fs.writeFileSync(path.join(leakDir, "source", "c.brs"), "p = \"file:///home/someone/x\"\n");
+    fs.writeFileSync(path.join(leakDir, "source", "d.brs"), 'k = "-----BEGIN ENCRYPTED PRIVATE KEY-----"\n');
+    fs.writeFileSync(path.join(leakDir, "source", "e.brs"), `t = "ghp_${"a".repeat(36)}"\n`);
+    fs.writeFileSync(path.join(leakDir, "source", "f.brs"), 'm.password = "hunter2secret"\n');
+    fs.writeFileSync(path.join(leakDir, "source", "bin", "g.brs"), 'aws = "AKIA' + "B".repeat(16) + '"\n');
+    fs.writeFileSync(path.join(leakDir, ".env"), "API_TOKEN=abcdef123\n");
+    const hits = runtime.scanPrivacyLeaks(leakDir);
+    const byFile = (f) => hits.filter((h) => h.file === f).map((h) => h.rule);
+    assert.ok(byFile("config.json").includes("windows-user-path"), JSON.stringify(hits));
+    assert.ok(byFile("source/a.brs").includes("windows-user-path"));
+    assert.ok(byFile("source/b.brs").includes("unix-home-path"));
+    assert.ok(byFile("source/c.brs").includes("unix-home-path"));
+    assert.ok(byFile("source/d.brs").includes("private-key-block"));
+    assert.ok(byFile("source/e.brs").includes("cloud-token"));
+    assert.ok(byFile("source/f.brs").includes("hardcoded-secret"));
+    assert.ok(byFile("source/bin/g.brs").includes("cloud-token"), "nested bin/ must be scanned");
+    assert.ok(byFile(".env").includes("hardcoded-secret"));
+    // No false positives on the clean sample or on benign code
+    assert.deepEqual(runtime.scanPrivacyLeaks(SAMPLE_CHANNEL), []);
+    const benign = path.join(tmpRoot, "privacy-benign");
+    fs.mkdirSync(path.join(benign, "source"), { recursive: true });
+    fs.writeFileSync(
+      path.join(benign, "source", "ok.brs"),
+      'm.top.password = ""\ntoken = response.token\npath = "C:/Users/Public/x"\nurl = "https://example.com/home/index"\n'
+    );
+    assert.deepEqual(runtime.scanPrivacyLeaks(benign), []);
+  });
+
+  await test("check & build: junction nested under images/bin/ is rejected (no out-of-tree file exfiltration)", async () => {
+    const proj = path.join(tmpRoot, "nested-junction");
+    copyDir(SAMPLE_CHANNEL, proj);
+    const secretDir = path.join(tmpRoot, "nested-secret");
+    fs.mkdirSync(secretDir, { recursive: true });
+    fs.writeFileSync(path.join(secretDir, "stolen.png"), "TOPSECRET");
+    fs.mkdirSync(path.join(proj, "images", "bin"), { recursive: true });
+    fs.symlinkSync(secretDir, path.join(proj, "images", "bin", "esc"), process.platform === "win32" ? "junction" : "dir");
+    const outZip = path.join(tmpRoot, "nested-junction.zip");
+    const build = await runtime.buildChannel({ projectDir: proj, outZip });
+    assert.equal(build.ok, false);
+    assert.match(build.error, /junction|symlink/i);
+    assert.ok(!fs.existsSync(outZip));
+    const check = await runtime.checkChannel(proj);
+    assert.ok(check.checks.some((c) => c.id === "CERT-SYMLINK" && c.status === "fail" && /images\/bin\/esc/.test(c.message)));
+  });
+
+  await test("build: --out through a junction inside the project, or a non-.zip --out, is refused", async () => {
+    const proj = path.join(tmpRoot, "out-junction");
+    copyDir(SAMPLE_CHANNEL, proj);
+    const elsewhere = path.join(tmpRoot, "out-elsewhere");
+    fs.mkdirSync(elsewhere, { recursive: true });
+    fs.mkdirSync(path.join(proj, "dist"), { recursive: true });
+    fs.symlinkSync(elsewhere, path.join(proj, "dist", "j"), process.platform === "win32" ? "junction" : "dir");
+    const r1 = await runtime.buildChannel({ projectDir: proj, outZip: path.join(proj, "dist", "j", "x.zip") });
+    assert.equal(r1.ok, false);
+    assert.match(r1.error, /junction|symlink/i);
+    assert.ok(!fs.existsSync(path.join(elsewhere, "x.zip")));
+    const r2 = await runtime.buildChannel({ projectDir: proj, outZip: path.join(tmpRoot, "evil.bat") });
+    assert.equal(r2.ok, false);
+    assert.match(r2.error, /\.zip/);
+    fs.rmSync(path.join(proj, "dist", "j"), { recursive: true, force: true });
+    const r3 = await runtime.buildChannel({ projectDir: proj, outZip: path.join(proj, "dist", "ok.zip") });
+    assert.equal(r3.ok, true, r3.error);
+  });
+
+  await test("check: corrupt / truncated / directory image assets fail cleanly; JPEG SOF after a large APP segment parses", async () => {
+    const imgDir = path.join(tmpRoot, "img-cases");
+    fs.mkdirSync(imgDir, { recursive: true });
+    const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    const truncPng = path.join(imgDir, "trunc.png");
+    fs.writeFileSync(truncPng, Buffer.from(sig));
+    const notIhdr = path.join(imgDir, "noihdr.png");
+    fs.writeFileSync(notIhdr, Buffer.from([...sig, 0, 0, 0, 13, 0x58, 0x58, 0x58, 0x58, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0]));
+    const truncJpg = path.join(imgDir, "trunc.jpg");
+    fs.writeFileSync(truncJpg, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x40, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]));
+    const loopJpg = path.join(imgDir, "zero.jpg");
+    fs.writeFileSync(loopJpg, Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(64, 0)]));
+    for (const f of [truncPng, notIhdr, truncJpg, loopJpg, imgDir]) {
+      assert.equal(runtime.readImageDimensions(f), null, `expected null for ${path.basename(f)}`);
+    }
+    // Valid JPEG whose SOF0 sits after a ~300 KB APP1 segment chain
+    const app = Buffer.alloc(65533, 0x20);
+    const appSegs = [];
+    for (let i = 0; i < 5; i++) appSegs.push(Buffer.from([0xff, 0xe1, 0xff, 0xff]), app);
+    const sof = Buffer.from([0xff, 0xc0, 0x00, 0x11, 0x08, 0x04, 0x38, 0x07, 0x80, 0x03, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    const bigJpg = path.join(imgDir, "big.jpg");
+    fs.writeFileSync(bigJpg, Buffer.concat([Buffer.from([0xff, 0xd8]), ...appSegs, sof, Buffer.from([0xff, 0xd9])]));
+    const dims = runtime.readImageDimensions(bigJpg);
+    assert.deepEqual([dims.format, dims.width, dims.height], ["jpeg", 1920, 1080]);
+
+    // Manifest asset pointing at a directory must produce a failing check, not a crash
+    const proj = path.join(tmpRoot, "dir-asset");
+    copyDir(SAMPLE_CHANNEL, proj);
+    fs.mkdirSync(path.join(proj, "images", "splashdir.png"), { recursive: true });
+    const manifestPath = path.join(proj, "manifest");
+    fs.writeFileSync(
+      manifestPath,
+      "\uFEFF" + fs.readFileSync(manifestPath, "utf8").replace(/splash_screen_fhd=.*/, "splash_screen_fhd=pkg:/images/splashdir.png")
+    );
+    const res = await runCli(["check", proj, "--json"]);
+    const json = JSON.parse(res.stdout);
+    assert.notEqual(res.status, 0);
+    assert.ok(json.checks.some((c) => c.id === "CERT-ASSET-SPLASH-FHD" && c.status === "fail"));
+    assert.ok(json.checks.some((c) => c.id === "CERT-MANIFEST-KEYS" && c.status === "pass"), "BOM must not hide the title key");
+    assert.notEqual(json.channelTitle, "dir-asset", "title parsed despite UTF-8 BOM");
+  });
+
+  await test("test: runaway BrightScript infinite loop is terminated by the time limit (no hang)", async () => {
+    const proj = path.join(tmpRoot, "runaway-test");
+    copyDir(SAMPLE_CHANNEL, proj);
+    fs.writeFileSync(path.join(proj, "tests", "Runaway.test.brs"), "sub TestRunaway()\n    while true\n    end while\nend sub\n");
+    const started = Date.now();
+    const res = await runCli(["test", proj, "--json"], { ROKUKIT_BRS_TIMEOUT_MS: "1500" });
+    assert.ok(Date.now() - started < 25000, "runner must not hang");
+    assert.notEqual(res.status, 0);
+    const json = JSON.parse(res.stdout);
+    const runaway = json.tests.find((t) => t.name === "TestRunaway");
+    assert.ok(runaway && runaway.passed === false);
+    assert.match(runaway.error, /time limit/i);
+    assert.equal(json.summary.passed, 4, "the other tests still run and pass");
+  });
+
+  await test("run: runaway channel logic is terminated; BrightScript injection & invalid steps are rejected", async () => {
+    const loopProj = path.join(tmpRoot, "runaway-sim");
+    makeLoopChannel(
+      loopProj,
+      "function createNavigationState() as object\n    while true\n    end while\n    return {}\nend function\nfunction handleRemoteKey(state, key) as object\n    return state\nend function\n"
+    );
+    const started = Date.now();
+    const sim = await withEnv({ ROKUKIT_BRS_TIMEOUT_MS: "1500" }, () =>
+      runtime.runChannelSimulation({ projectDir: loopProj, scriptSteps: [{ action: "down" }], outDir: path.join(tmpRoot, "runaway-frames") })
+    );
+    assert.ok(Date.now() - started < 20000);
+    assert.equal(sim.ok, false);
+    assert.match(sim.error, /time limit/i);
+
+    const outDir = path.join(tmpRoot, "inject-frames");
+    const inj = await runtime.runChannelSimulation({
+      projectDir: SAMPLE_CHANNEL,
+      outDir,
+      scriptSteps: [{ action: "deeplink", contentId: 'x"\nprint "__INJECTED__"\n\'', mediaType: "movie" }],
+    });
+    assert.equal(inj.ok, false);
+    assert.match(inj.error, /control characters/i);
+    assert.ok(!JSON.stringify(inj).includes("__INJECTED__\n"));
+
+    const unknown = await runtime.runChannelSimulation({ projectDir: SAMPLE_CHANNEL, outDir, scriptSteps: [{ action: "rm -rf" }] });
+    assert.equal(unknown.ok, false);
+    assert.match(unknown.error, /unsupported action/i);
+
+    const tooMany = await runtime.runChannelSimulation({
+      projectDir: SAMPLE_CHANNEL,
+      outDir,
+      scriptSteps: Array.from({ length: 501 }, () => ({ action: "down" })),
+    });
+    assert.equal(tooMany.ok, false);
+    assert.match(tooMany.error, /maximum/i);
+
+    const traversal = await runtime.runChannelSimulation({
+      projectDir: SAMPLE_CHANNEL,
+      outDir,
+      scriptSteps: [{ action: "screenshot", name: "..\\..\\..\\evil.bat" }, { action: "screenshot", name: "CON" }],
+    });
+    assert.equal(traversal.ok, true, traversal.error);
+    for (const shot of traversal.screenshots) {
+      assert.equal(path.dirname(shot), path.resolve(outDir));
+      assert.match(path.basename(shot), /\.png$/);
+    }
+
+    const badJsonScript = path.join(tmpRoot, "bad-script.json");
+    fs.writeFileSync(badJsonScript, "null");
+    const cliRes = await runCli(["run", SAMPLE_CHANNEL, "--script", badJsonScript, "--out-dir", outDir, "--json"]);
+    assert.notEqual(cliRes.status, 0);
+    assert.match(JSON.parse(cliRes.stdout).error, /Invalid simulation script/);
+  });
+
+  await test("mcp: oversized frame tail is never executed; malformed frames error; paths outside roots are refused", async () => {
+    const root = path.join(tmpRoot, "mcp-root");
+    fs.mkdirSync(root, { recursive: true });
+    copyDir(SAMPLE_CHANNEL, path.join(root, "chan"));
+    fs.symlinkSync(SAMPLE_CHANNEL, path.join(root, "escape-link"), process.platform === "win32" ? "junction" : "dir");
+    const result = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [CLI_PATH, "mcp"], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, ROKUKIT_MCP_ROOTS: root },
+      });
+      let stdout = "";
+      child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+      child.stderr.resume();
+      child.on("error", reject);
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error("MCP server did not exit on stdin EOF"));
+      }, 60000);
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        resolve({ code, stdout });
+      });
+      const w = (s) => child.stdin.write(s);
+      w("x".repeat(2 * 1024 * 1024 + 16));
+      w(' {"jsonrpc":"2.0","id":"SMUGGLED","method":"tools/list"}\n');
+      w("this is not json\n");
+      w("[1,2,3]\n");
+      w("5\n");
+      w(JSON.stringify({ jsonrpc: "2.0", id: 70, method: "tools/call", params: { name: 5 } }) + "\n");
+      w(JSON.stringify({ jsonrpc: "2.0", id: 71, method: "tools/call", params: { name: "cert_check", arguments: "oops" } }) + "\n");
+      w(JSON.stringify({ jsonrpc: "2.0", id: 77, method: "ping" }) + "\n");
+      w(JSON.stringify({ jsonrpc: "2.0", id: 78, method: "tools/call", params: { name: "build_channel", arguments: { projectDir: SAMPLE_CHANNEL } } }) + "\n");
+      w(JSON.stringify({ jsonrpc: "2.0", id: 79, method: "tools/call", params: { name: "cert_check", arguments: { projectDir: path.join(root, "escape-link") } } }) + "\n");
+      w(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 80,
+          method: "tools/call",
+          params: { name: "build_channel", arguments: { projectDir: path.join(root, "chan"), outZip: path.join(tmpRoot, "outside-root.zip") } },
+        }) + "\n"
+      );
+      w(JSON.stringify({ jsonrpc: "2.0", id: 81, method: "tools/call", params: { name: "device_install", arguments: { host: "127.0.0.1", zipPath: path.join(REPO_ROOT, "README.md") } } }) + "\n");
+      w(JSON.stringify({ jsonrpc: "2.0", id: 82, method: "tools/call", params: { name: "device_keypress", arguments: { host: "rebind.example.com", key: "Home" } } }) + "\n");
+      w(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 83,
+          method: "tools/call",
+          params: { name: "build_channel", arguments: { projectDir: path.join(root, "chan"), outZip: path.join(root, "inside.zip") } },
+        })
+      ); // final frame without trailing newline, terminated by EOF
+      child.stdin.end();
+    });
+    assert.equal(result.code, 0);
+    const lines = result.stdout.split(/\r?\n/).filter((l) => l.trim());
+    const parsed = lines.map((l) => JSON.parse(l)); // every stdout byte must be valid JSON-RPC
+    assert.ok(!parsed.some((r) => r.id === "SMUGGLED"), "tail of an oversized frame must never be executed");
+    const byId = new Map(parsed.filter((r) => r.id !== null).map((r) => [r.id, r]));
+    const nullIdErrors = parsed.filter((r) => r.id === null).map((r) => r.error.code);
+    assert.deepEqual(nullIdErrors, [-32600, -32700, -32600, -32600]);
+    assert.equal(byId.get(70).error.code, -32602);
+    assert.equal(byId.get(71).error.code, -32602);
+    assert.deepEqual(byId.get(77).result, {});
+    for (const id of [78, 79, 80, 81]) {
+      assert.equal(byId.get(id).result.isError, true, `id ${id} should be refused`);
+      assert.match(byId.get(id).result.content[0].text, /outside the allowed MCP workspace roots|must end with \.zip/);
+    }
+    assert.equal(byId.get(82).result.isError, true);
+    assert.equal(byId.get(83).result.isError, false, byId.get(83).result.content[0].text);
+    assert.ok(fs.existsSync(path.join(root, "inside.zip")));
+    assert.ok(!fs.existsSync(path.join(tmpRoot, "outside-root.zip")));
+  });
+}
+
+async function withEnv(vars, fn) {
+  const saved = {};
+  for (const [k, v] of Object.entries(vars)) {
+    saved[k] = process.env[k];
+    process.env[k] = v;
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 }
 
 async function main() {
@@ -498,7 +1025,10 @@ async function main() {
         assert.ok(!res.stdout.includes("SENSITIVE_DEV_ID_112233"), "device-id must never appear in output");
         const json = JSON.parse(res.stdout);
         assert.equal(json.ok, true);
-        assert.equal(json.friendlyName, "Mock Roku Stick 4K");
+        for (const secret of ["PRIVATE_FRIENDLY_NAME_XYZ", "PRIVATE_USER_DEVICE_NAME_XYZ", "PRIVATE_UDN", "de:ad:be:ef"]) {
+          assert.ok(!res.stdout.includes(secret), `${secret} must never appear in output`);
+        }
+        assert.equal(json.friendlyName, "Roku Streaming Stick 4K");
         assert.equal(json.developerEnabled, true);
       });
 
@@ -594,6 +1124,7 @@ async function main() {
       await test("mcp: full stdio JSON-RPC 2.0 round-trip with zero stray stdout bytes and clean EOF exit", async () => {
         const mcpOutDir = path.join(tmpRoot, "mcp-sim");
         const mcpZip = path.join(tmpRoot, "mcp-built.zip");
+        const mcpRoots = { ROKUKIT_MCP_ROOTS: [REPO_ROOT, tmpRoot].join(path.delimiter) };
         const { code, stdout } = await runMcpSession([
           { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {} } },
           { jsonrpc: "2.0", method: "notifications/initialized" },
@@ -627,7 +1158,7 @@ async function main() {
             method: "tools/call",
             params: { name: "device_info", arguments: { host: "169.254.169.254", port: 80 } },
           },
-        ]);
+        ], mcpRoots);
 
         assert.equal(code, 0, "MCP server must exit 0 cleanly on stdin EOF");
         const lines = stdout
@@ -667,6 +1198,8 @@ async function main() {
         assert.equal(responses.get(8).result.isError, false);
         assert.equal(responses.get(9).result.isError, true);
       });
+
+      await redTeamRound2Tests({ tmpRoot, mock, mockPassword });
     } finally {
       await mock.close();
     }

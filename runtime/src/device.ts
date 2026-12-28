@@ -4,7 +4,7 @@ import * as fs from "fs";
 import * as http from "http";
 import * as net from "net";
 import * as path from "path";
-import { redactSecrets, validateLanHost, validatePort } from "./security";
+import { assertSafeOutputPath, redactSecrets, resolveLanHost, validateLanHost, validatePort } from "./security";
 import { DeviceActionResult, DeviceInfoResult, DiscoveredRokuDevice } from "./types";
 
 const ALLOWED_ECP_KEYS = new Set([
@@ -62,12 +62,17 @@ const KEY_ALIASES: Record<string, string> = {
   poweroff: "PowerOff",
 };
 
+/**
+ * Normalizes a remote key to a canonical ECP key name.
+ * Literal keys are restricted to Lit_ + one unreserved ASCII char, or Lit_ + 1-4 percent-encoded bytes (one UTF-8
+ * character). Anything else (path segments, CR/LF, '/', '..', raw unicode) is rejected.
+ */
 export function normalizeEcpKey(rawKey: string): string {
   const trimmed = (rawKey || "").trim();
   if (!trimmed) {
     throw new Error("Remote key is required");
   }
-  if (/^Lit_[A-Za-z0-9%._~-]{1,6}$/.test(trimmed)) {
+  if (/^Lit_(?:[A-Za-z0-9._~-]|(?:%[0-9A-Fa-f]{2}){1,4})$/.test(trimmed)) {
     return trimmed;
   }
   if (ALLOWED_ECP_KEYS.has(trimmed)) {
@@ -77,16 +82,25 @@ export function normalizeEcpKey(rawKey: string): string {
   if (alias) {
     return alias;
   }
-  throw new Error(`Unsupported Roku ECP key: ${rawKey}`);
+  throw new Error(`Unsupported Roku ECP key: ${String(rawKey).slice(0, 32).replace(/[\r\n]/g, "?")}`);
+}
+
+/** Builds the ECP request path for a normalized key. Already percent-encoded Lit_ values are NOT re-encoded. */
+export function ecpKeypressPath(normalizedKey: string): string {
+  if (!/^(?:Lit_(?:[A-Za-z0-9._~-]|(?:%[0-9A-Fa-f]{2}){1,4})|[A-Za-z]+)$/.test(normalizedKey)) {
+    throw new Error("Invalid normalized ECP key");
+  }
+  return `/keypress/${normalizedKey}`;
 }
 
 interface HttpResponseData {
   statusCode: number;
   headers: http.IncomingHttpHeaders;
+  rawHeaders?: string[];
   body: Buffer;
 }
 
-function httpRequest(options: {
+interface HttpRequestOptions {
   host: string;
   port: number;
   method: string;
@@ -95,28 +109,56 @@ function httpRequest(options: {
   body?: Buffer;
   timeoutMs?: number;
   maxBytes?: number;
-}): Promise<HttpResponseData> {
-  const safeHost = validateLanHost(options.host);
+}
+
+async function httpRequest(options: HttpRequestOptions): Promise<HttpResponseData> {
+  // Resolve + validate EVERY resolved address, then connect to the pinned IP (defeats DNS rebinding:
+  // a *.local name resolving to 169.254.169.254 / a public IP is refused before any socket is opened).
+  const pinnedIp = await resolveLanHost(options.host);
   const safePort = validatePort(options.port, "HTTP port");
   const timeoutMs = options.timeoutMs ?? 8000;
   const maxBytes = options.maxBytes ?? 16 * 1024 * 1024;
+  if (!options.requestPath.startsWith("/") || /[\r\n\0\s]/.test(options.requestPath)) {
+    throw new Error("Invalid request path");
+  }
 
   return new Promise((resolve, reject) => {
     const reqHeaders: Record<string, string | number> = {
       ...(options.headers || {}),
     };
+    for (const [k, v] of Object.entries(reqHeaders)) {
+      if (/[\r\n\0]/.test(String(v)) || /[\r\n\0:]/.test(k)) {
+        reject(new Error(`Invalid header rejected: ${k}`));
+        return;
+      }
+    }
     if (options.body && reqHeaders["Content-Length"] === undefined) {
       reqHeaders["Content-Length"] = options.body.length;
     }
+    if (!options.body && options.method !== "GET" && options.method !== "HEAD" && reqHeaders["Content-Length"] === undefined) {
+      reqHeaders["Content-Length"] = 0;
+    }
 
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    // NOTE: Node's http.request never follows redirects. A 3xx (e.g. Location: http://169.254.169.254/) is
+    // returned to the caller as a non-2xx status and treated as a failure; it is never re-requested.
     const req = http.request(
       {
-        hostname: safeHost,
+        host: pinnedIp,
+        family: net.isIP(pinnedIp) === 6 ? 6 : 4,
         port: safePort,
         method: options.method,
         path: options.requestPath,
         headers: reqHeaders,
         timeout: timeoutMs,
+        agent: false,
+        maxHeaderSize: 64 * 1024,
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -129,10 +171,14 @@ function httpRequest(options: {
           }
           chunks.push(chunk);
         });
+        res.on("error", (err) => fail(err));
         res.on("end", () => {
+          if (settled) return;
+          settled = true;
           resolve({
             statusCode: res.statusCode || 0,
             headers: res.headers,
+            rawHeaders: res.rawHeaders,
             body: Buffer.concat(chunks),
           });
         });
@@ -140,9 +186,9 @@ function httpRequest(options: {
     );
 
     req.on("timeout", () => {
-      req.destroy(new Error(`Request to ${safeHost}:${safePort}${options.requestPath} timed out after ${timeoutMs}ms`));
+      req.destroy(new Error(`Request to ${pinnedIp}:${safePort}${options.requestPath} timed out after ${timeoutMs}ms`));
     });
-    req.on("error", (err) => reject(err));
+    req.on("error", (err) => fail(err));
     if (options.body) {
       req.write(options.body);
     }
@@ -150,59 +196,141 @@ function httpRequest(options: {
   });
 }
 
-function md5Hex(input: string): string {
-  return crypto.createHash("md5").update(input).digest("hex");
+type DigestAlgorithm = "MD5" | "MD5-SESS" | "SHA-256" | "SHA-256-SESS";
+
+function digestHash(algorithm: DigestAlgorithm, input: string): string {
+  const base = algorithm.startsWith("SHA-256") ? "sha256" : "md5";
+  return crypto.createHash(base).update(input, "utf8").digest("hex");
 }
 
-function parseDigestChallenge(header: string): Record<string, string> {
+/** Parses one Digest challenge (RFC 7616 auth-param list), honoring quoted-string escapes (\" and \\). */
+export function parseDigestChallenge(header: string): Record<string, string> {
   const out: Record<string, string> = {};
-  const stripped = header.replace(/^Digest\s+/i, "");
-  const regex = /([a-zA-Z0-9_-]+)=(?:"([^"]*)"|([^,\s]*))/g;
-  let m: RegExpExecArray | null;
-  while ((m = regex.exec(stripped)) !== null) {
-    out[m[1].toLowerCase()] = m[2] !== undefined ? m[2] : m[3];
+  const text = header.replace(/^\s*Digest\s+/i, "");
+  let i = 0;
+  while (i < text.length) {
+    while (i < text.length && /[\s,]/.test(text[i])) i++;
+    const keyStart = i;
+    while (i < text.length && /[A-Za-z0-9_-]/.test(text[i])) i++;
+    const key = text.slice(keyStart, i).toLowerCase();
+    while (i < text.length && /\s/.test(text[i])) i++;
+    if (!key || text[i] !== "=") {
+      // skip garbage up to next comma
+      while (i < text.length && text[i] !== ",") i++;
+      continue;
+    }
+    i++; // '='
+    while (i < text.length && /\s/.test(text[i])) i++;
+    let value = "";
+    if (text[i] === '"') {
+      i++;
+      while (i < text.length && text[i] !== '"') {
+        if (text[i] === "\\" && i + 1 < text.length) {
+          i++;
+        }
+        value += text[i];
+        i++;
+      }
+      i++; // closing quote
+    } else {
+      const vStart = i;
+      while (i < text.length && text[i] !== "," && !/\s/.test(text[i])) i++;
+      value = text.slice(vStart, i);
+    }
+    if (key !== "__proto__" && key !== "constructor" && key !== "prototype") {
+      out[key] = value;
+    }
   }
   return out;
 }
 
-function buildDigestAuthHeader(params: {
+/** Picks the Digest challenge among (possibly multiple) WWW-Authenticate headers, e.g. "Basic ..., Digest ...". */
+export function pickDigestChallenge(rawHeaders: string[] | undefined, joined: string | string[] | undefined): string | null {
+  const candidates: string[] = [];
+  if (rawHeaders) {
+    for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+      if (rawHeaders[i].toLowerCase() === "www-authenticate") candidates.push(rawHeaders[i + 1]);
+    }
+  }
+  if (candidates.length === 0 && joined) {
+    candidates.push(...(Array.isArray(joined) ? joined : [joined]));
+  }
+  for (const c of candidates) {
+    const idx = c.search(/(?:^|[\s,])Digest\s+/i);
+    if (idx >= 0) {
+      return c.slice(idx).replace(/^[\s,]+/, "");
+    }
+  }
+  return null;
+}
+
+function quoteDigestValue(value: string): string {
+  if (/[\r\n\0]/.test(value)) {
+    throw new Error("Digest parameter contains control characters");
+  }
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+export function buildDigestAuthHeader(params: {
   username: string;
   password: string;
   method: string;
   uri: string;
   challenge: Record<string, string>;
+  body?: Buffer;
+  cnonce?: string;
 }): string {
-  const realm = params.challenge.realm || "";
-  const nonce = params.challenge.nonce || "";
+  const realm = params.challenge.realm ?? "";
+  const nonce = params.challenge.nonce ?? "";
+  if (!nonce) {
+    throw new Error("Digest challenge is missing a nonce");
+  }
   const opaque = params.challenge.opaque;
-  const qopRaw = params.challenge.qop || "";
-  const qopChoices = qopRaw
+  const algoRaw = (params.challenge.algorithm || "MD5").trim().toUpperCase();
+  if (!["MD5", "MD5-SESS", "SHA-256", "SHA-256-SESS"].includes(algoRaw)) {
+    throw new Error(`Unsupported HTTP Digest algorithm: ${algoRaw.slice(0, 32)}`);
+  }
+  const algorithm = algoRaw as DigestAlgorithm;
+  const qopChoices = (params.challenge.qop || "")
     .split(",")
-    .map((s) => s.trim())
+    .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
-  const qop = qopChoices.includes("auth") ? "auth" : qopChoices[0] || "";
+  const qop = qopChoices.includes("auth") ? "auth" : qopChoices.includes("auth-int") ? "auth-int" : "";
+  if (qopChoices.length > 0 && !qop) {
+    throw new Error("Unsupported HTTP Digest qop");
+  }
 
-  const ha1 = md5Hex(`${params.username}:${realm}:${params.password}`);
-  const ha2 = md5Hex(`${params.method.toUpperCase()}:${params.uri}`);
   const nc = "00000001";
-  const cnonce = crypto.randomBytes(8).toString("hex");
+  const cnonce = params.cnonce ?? crypto.randomBytes(16).toString("hex");
+  let ha1 = digestHash(algorithm, `${params.username}:${realm}:${params.password}`);
+  if (algorithm.endsWith("-SESS")) {
+    ha1 = digestHash(algorithm, `${ha1}:${nonce}:${cnonce}`);
+  }
+  const bodyHash = digestHash(algorithm, (params.body ?? Buffer.alloc(0)).toString("latin1"));
+  const ha2 =
+    qop === "auth-int"
+      ? digestHash(algorithm, `${params.method.toUpperCase()}:${params.uri}:${bodyHash}`)
+      : digestHash(algorithm, `${params.method.toUpperCase()}:${params.uri}`);
 
   const response = qop
-    ? md5Hex(`${ha1}:${nonce}:${nc}:${cnonce}:${qop}:${ha2}`)
-    : md5Hex(`${ha1}:${nonce}:${ha2}`);
+    ? digestHash(algorithm, `${ha1}:${nonce}:${nc}:${cnonce}:${qop}:${ha2}`)
+    : digestHash(algorithm, `${ha1}:${nonce}:${ha2}`);
 
   const fields: string[] = [
-    `username="${params.username}"`,
-    `realm="${realm}"`,
-    `nonce="${nonce}"`,
-    `uri="${params.uri}"`,
+    `username=${quoteDigestValue(params.username)}`,
+    `realm=${quoteDigestValue(realm)}`,
+    `nonce=${quoteDigestValue(nonce)}`,
+    `uri=${quoteDigestValue(params.uri)}`,
     `response="${response}"`,
   ];
+  if (params.challenge.algorithm) {
+    fields.push(`algorithm=${algoRaw === "MD5-SESS" ? "MD5-sess" : algoRaw === "SHA-256-SESS" ? "SHA-256-sess" : algoRaw}`);
+  }
   if (qop) {
     fields.push(`qop=${qop}`, `nc=${nc}`, `cnonce="${cnonce}"`);
   }
-  if (opaque) {
-    fields.push(`opaque="${opaque}"`);
+  if (opaque !== undefined) {
+    fields.push(`opaque=${quoteDigestValue(opaque)}`);
   }
   return `Digest ${fields.join(", ")}`;
 }
@@ -217,53 +345,40 @@ async function digestHttpRequest(options: {
   headers?: Record<string, string>;
   body?: Buffer;
   timeoutMs?: number;
+  maxBytes?: number;
 }): Promise<HttpResponseData> {
-  // Step 1: Probe challenge without leaking credentials (HEAD/GET or empty probe on same path)
-  const challengeRes = await httpRequest({
+  if (!options.username || /[\r\n\0:"]/.test(options.username) || options.username.length > 64) {
+    throw new Error("Invalid developer username");
+  }
+  // Step 1: unauthenticated probe with the SAME method (no body, no credentials) to obtain the challenge.
+  const probe = await httpRequest({
     host: options.host,
     port: options.port,
-    method: options.method === "GET" ? "GET" : "HEAD",
+    method: options.method,
     requestPath: options.requestPath,
     timeoutMs: options.timeoutMs ?? 8000,
+    maxBytes: options.method === "GET" ? options.maxBytes : 256 * 1024,
   });
 
-  if (challengeRes.statusCode !== 401) {
-    if (options.method === "GET") {
-      return challengeRes;
+  if (probe.statusCode !== 401) {
+    if (options.method === "GET" || !options.body) {
+      return probe;
     }
-    // Retry probe with POST empty if server only challenges on POST
-    const postProbe = await httpRequest({
-      host: options.host,
-      port: options.port,
-      method: options.method,
-      requestPath: options.requestPath,
-      timeoutMs: options.timeoutMs ?? 8000,
-    });
-    if (postProbe.statusCode !== 401) {
-      return postProbe;
-    }
-    const wwwAuth2 = String(postProbe.headers["www-authenticate"] || "");
-    const challenge2 = parseDigestChallenge(wwwAuth2);
-    const authHeader2 = buildDigestAuthHeader({
-      username: options.username,
-      password: options.password,
-      method: options.method,
-      uri: options.requestPath,
-      challenge: challenge2,
-    });
+    // Device did not ask for auth: send the real request (with its body) once, still without credentials.
     return httpRequest({
       host: options.host,
       port: options.port,
       method: options.method,
       requestPath: options.requestPath,
-      headers: { ...(options.headers || {}), Authorization: authHeader2 },
+      headers: options.headers,
       body: options.body,
       timeoutMs: options.timeoutMs ?? 15000,
+      maxBytes: options.maxBytes,
     });
   }
 
-  const wwwAuth = String(challengeRes.headers["www-authenticate"] || "");
-  if (!/^Digest\s+/i.test(wwwAuth)) {
+  const wwwAuth = pickDigestChallenge(probe.rawHeaders, probe.headers["www-authenticate"]);
+  if (!wwwAuth) {
     throw new Error("Device did not return a valid HTTP Digest authentication challenge");
   }
   const challenge = parseDigestChallenge(wwwAuth);
@@ -273,9 +388,10 @@ async function digestHttpRequest(options: {
     method: options.method,
     uri: options.requestPath,
     challenge,
+    body: options.body,
   });
 
-  return httpRequest({
+  const res = await httpRequest({
     host: options.host,
     port: options.port,
     method: options.method,
@@ -283,7 +399,21 @@ async function digestHttpRequest(options: {
     headers: { ...(options.headers || {}), Authorization: authHeader },
     body: options.body,
     timeoutMs: options.timeoutMs ?? 15000,
+    maxBytes: options.maxBytes,
   });
+  if (res.statusCode === 401) {
+    throw new Error("Device rejected the developer credentials (HTTP 401). Check the developer username/password.");
+  }
+  return res;
+}
+
+/** Strips characters that could break out of a multipart header (quotes, CR/LF, NUL, backslash). */
+function sanitizeMultipartToken(value: string, fallback: string, maxLen = 128): string {
+  const clean = String(value || "")
+    .replace(/[\r\n\0"\\]/g, "")
+    .trim()
+    .slice(0, maxLen);
+  return clean || fallback;
 }
 
 function buildMultipartForm(
@@ -294,9 +424,10 @@ function buildMultipartForm(
   const chunks: Buffer[] = [];
 
   for (const field of fields) {
+    const value = String(field.value).replace(/[\r\n\0]/g, " ");
     chunks.push(
       Buffer.from(
-        `--${boundary}\r\nContent-Disposition: form-data; name="${field.name}"\r\n\r\n${field.value}\r\n`,
+        `--${boundary}\r\nContent-Disposition: form-data; name="${sanitizeMultipartToken(field.name, "field")}"\r\n\r\n${value}\r\n`,
         "utf8"
       )
     );
@@ -304,7 +435,7 @@ function buildMultipartForm(
   if (file) {
     chunks.push(
       Buffer.from(
-        `--${boundary}\r\nContent-Disposition: form-data; name="${file.name}"; filename="${file.filename}"\r\nContent-Type: ${file.contentType}\r\n\r\n`,
+        `--${boundary}\r\nContent-Disposition: form-data; name="${sanitizeMultipartToken(file.name, "archive")}"; filename="${sanitizeMultipartToken(file.filename, "channel.zip")}"\r\nContent-Type: ${sanitizeMultipartToken(file.contentType, "application/octet-stream")}\r\n\r\n`,
         "utf8"
       )
     );
@@ -362,9 +493,15 @@ export async function discoverRokuDevices(timeoutMs = 2500): Promise<DiscoveredR
       let port = 8060;
       try {
         const parsed = new URL(location);
-        ip = validateLanHost(parsed.hostname);
-        port = Number(parsed.port) || 8060;
+        // LOCATION must point at the responder itself; a spoofed LOCATION to another host is ignored.
+        const locHost = validateLanHost(parsed.hostname.replace(/^\[|\]$/g, ""));
+        ip = validateLanHost(rinfo.address);
+        if (locHost !== ip) {
+          throw new Error("LOCATION host mismatch");
+        }
+        port = validatePort(Number(parsed.port) || 8060, "ECP port");
       } catch {
+        port = 8060;
         try {
           ip = validateLanHost(rinfo.address);
         } catch {
@@ -375,8 +512,8 @@ export async function discoverRokuDevices(timeoutMs = 2500): Promise<DiscoveredR
         devices.set(ip, {
           ip,
           port,
-          location,
-          server: srvMatch ? srvMatch[1].trim() : "Roku ECP",
+          location: `http://${ip}:${port}/`,
+          server: redactSecrets((srvMatch ? srvMatch[1].trim() : "Roku ECP").slice(0, 128), []),
         });
       }
     });
@@ -415,6 +552,7 @@ export async function getDeviceInfo(host: string, port = 8060): Promise<DeviceIn
       method: "GET",
       requestPath: "/query/device-info",
       timeoutMs: 6000,
+      maxBytes: 256 * 1024,
     });
     if (res.statusCode < 200 || res.statusCode >= 300) {
       return {
@@ -438,7 +576,8 @@ export async function getDeviceInfo(host: string, port = 8060): Promise<DeviceIn
       ok: true,
       host: safeHost,
       port: safePort,
-      friendlyName: extractXmlTag(xml, "friendly-device-name") || extractXmlTag(xml, "user-device-name") || "Roku Device",
+      // Privacy: never surface user-chosen names (user-device-name / friendly-device-name), serials, UDN or MACs.
+      friendlyName: extractXmlTag(xml, "friendly-model-name") || extractXmlTag(xml, "model-name") || "Roku Device",
       modelName: extractXmlTag(xml, "model-name") || "Unknown Model",
       modelNumber: extractXmlTag(xml, "model-number") || "",
       softwareVersion: swBuild ? `${swVer}.${swBuild}` : swVer,
@@ -458,7 +597,7 @@ export async function getDeviceInfo(host: string, port = 8060): Promise<DeviceIn
       uiResolution: "",
       developerEnabled: false,
       isTv: false,
-      error: err instanceof Error ? err.message : String(err),
+      error: redactSecrets(err instanceof Error ? err.message : String(err), []),
     };
   }
 }
@@ -472,7 +611,7 @@ export async function sendDeviceKeypress(host: string, key: string, port = 8060)
       host: safeHost,
       port: safePort,
       method: "POST",
-      requestPath: `/keypress/${encodeURIComponent(safeKey)}`,
+      requestPath: ecpKeypressPath(safeKey),
       timeoutMs: 5000,
     });
     const ok = res.statusCode >= 200 && res.statusCode < 300;
@@ -510,8 +649,8 @@ export async function launchDeviceChannel(options: {
       throw new Error(`Invalid app ID: ${appId}`);
     }
     const qs = new URLSearchParams();
-    if (options.contentId) qs.set("contentId", options.contentId);
-    if (options.mediaType) qs.set("mediaType", options.mediaType);
+    if (options.contentId) qs.set("contentId", String(options.contentId).slice(0, 512));
+    if (options.mediaType) qs.set("mediaType", String(options.mediaType).slice(0, 64));
     const query = qs.toString();
     const requestPath = `/launch/${appId}${query ? `?${query}` : ""}`;
 
@@ -557,10 +696,20 @@ export async function installChannelOnDevice(options: {
       throw new Error("Roku developer password is required (pass --password or set ROKUKIT_DEV_PASSWORD)");
     }
     const resolvedZip = path.resolve(options.zipPath);
-    if (!fs.existsSync(resolvedZip)) {
-      throw new Error(`Channel zip file not found: ${resolvedZip}`);
+    if (!fs.existsSync(resolvedZip) || !fs.statSync(resolvedZip).isFile()) {
+      throw new Error(`Channel zip file not found: ${path.basename(resolvedZip)}`);
+    }
+    if (!resolvedZip.toLowerCase().endsWith(".zip")) {
+      throw new Error("Sideload archive must be a .zip file");
+    }
+    const zipSize = fs.statSync(resolvedZip).size;
+    if (zipSize > 64 * 1024 * 1024) {
+      throw new Error(`Channel zip is too large to sideload (${zipSize} bytes)`);
     }
     const zipData = fs.readFileSync(resolvedZip);
+    if (zipData.length < 4 || zipData.readUInt32LE(0) !== 0x04034b50) {
+      throw new Error("Sideload archive is not a valid zip file");
+    }
     const form = buildMultipartForm([{ name: "mysubmit", value: "Install" }], {
       name: "archive",
       filename: path.basename(resolvedZip),
@@ -647,6 +796,9 @@ export async function captureDeviceScreenshot(options: {
         ? imgMatch[1]
         : `/${imgMatch[1]}`
       : "/pkgs/dev.jpg";
+    if (!/^\/pkgs\/dev\.(?:png|jpe?g)(?:\?[A-Za-z0-9=&._-]*)?$/i.test(imgPath)) {
+      throw new Error("Device returned an unexpected screenshot path");
+    }
 
     const imgRes = await digestHttpRequest({
       host: safeHost,
@@ -662,7 +814,7 @@ export async function captureDeviceScreenshot(options: {
       throw new Error(`Failed to fetch screenshot from ${imgPath} (HTTP ${imgRes.statusCode})`);
     }
 
-    const resolvedOut = path.resolve(options.outPath);
+    const resolvedOut = assertSafeOutputPath(options.outPath);
     fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
     fs.writeFileSync(resolvedOut, imgRes.body);
 
@@ -710,7 +862,7 @@ export async function packageChannelOnDevice(options: {
 
     const form = buildMultipartForm([
       { name: "mysubmit", value: "Package" },
-      { name: "app_name", value: options.appName || "RokuChannel" },
+      { name: "app_name", value: sanitizeMultipartToken(options.appName, "RokuChannel", 64) },
       { name: "passwd", value: signingPassword },
       { name: "pkg_time", value: String(Date.now()) },
     ]);
@@ -737,6 +889,9 @@ export async function packageChannelOnDevice(options: {
       throw new Error("Device did not return a downloadable signed .pkg link");
     }
     const pkgPath = linkMatch[1].startsWith("/") ? linkMatch[1] : `/${linkMatch[1]}`;
+    if (!/^\/pkgs\/[A-Za-z0-9._-]+\.pkg$/.test(pkgPath) || pkgPath.includes("..")) {
+      throw new Error("Device returned an unexpected package download path");
+    }
 
     const downloadRes = await digestHttpRequest({
       host: safeHost,
@@ -746,13 +901,14 @@ export async function packageChannelOnDevice(options: {
       username: options.username || "rokudev",
       password,
       timeoutMs: 25000,
+      maxBytes: 128 * 1024 * 1024,
     });
 
     if (downloadRes.statusCode < 200 || downloadRes.statusCode >= 300 || downloadRes.body.length === 0) {
       throw new Error(`Failed to download signed package from ${pkgPath} (HTTP ${downloadRes.statusCode})`);
     }
 
-    const resolvedOut = path.resolve(options.outPath);
+    const resolvedOut = assertSafeOutputPath(options.outPath);
     fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
     fs.writeFileSync(resolvedOut, downloadRes.body);
 
@@ -788,7 +944,7 @@ export async function readDeviceTelnetLogs(options: {
   let safeHost: string;
   let safePort: number;
   try {
-    safeHost = validateLanHost(options.host);
+    safeHost = await resolveLanHost(options.host);
     safePort = validatePort(options.port ?? 8085, "Telnet debug port");
   } catch (err) {
     return {
@@ -864,6 +1020,10 @@ export async function readDeviceTelnetLogs(options: {
         return;
       }
       buffer += chunk.toString("utf8");
+      if (buffer.length > 16384 && !/\n/.test(buffer)) {
+        // Single over-long line: cap it instead of buffering unbounded text
+        buffer = buffer.slice(0, 16384);
+      }
       const parts = buffer.split(/\r?\n/);
       buffer = parts.pop() ?? "";
       for (const p of parts) {
@@ -885,6 +1045,7 @@ export async function readDeviceTelnetLogs(options: {
       finish(false, err.message);
     });
 
-    socket.connect(safePort, safeHost);
+    socket.setNoDelay(true);
+    socket.connect({ port: safePort, host: safeHost });
   });
 }

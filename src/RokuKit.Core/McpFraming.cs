@@ -20,17 +20,25 @@ public static class McpFraming
         "device_logs",
     ];
 
-    public static string BuildClientConfigJson(string cliJsPath, string nodeExecutable = "node")
+    /// <summary>
+    /// Builds an MCP client config. When <paramref name="allowedRoots"/> is provided it is emitted as the
+    /// ROKUKIT_MCP_ROOTS environment variable, which limits every tool path argument to those directories.
+    /// </summary>
+    public static string BuildClientConfigJson(string cliJsPath, string nodeExecutable = "node", string? allowedRoots = null)
     {
+        object server = string.IsNullOrWhiteSpace(allowedRoots)
+            ? new { command = nodeExecutable, args = new[] { cliJsPath, "mcp" } }
+            : new
+            {
+                command = nodeExecutable,
+                args = new[] { cliJsPath, "mcp" },
+                env = new Dictionary<string, string> { ["ROKUKIT_MCP_ROOTS"] = allowedRoots },
+            };
         var payload = new
         {
             mcpServers = new Dictionary<string, object>
             {
-                ["rokukit"] = new
-                {
-                    command = nodeExecutable,
-                    args = new[] { cliJsPath, "mcp" },
-                },
+                ["rokukit"] = server,
             },
         };
         return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
@@ -74,7 +82,11 @@ public static class McpFraming
         {
             using var doc = JsonDocument.Parse(trimmed);
             var root = doc.RootElement;
-            if (!root.TryGetProperty("jsonrpc", out var ver) || ver.GetString() != "2.0")
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return new McpFrameValidation(false, null, "Frame must be a single JSON object.");
+            }
+            if (!root.TryGetProperty("jsonrpc", out var ver) || ver.ValueKind != JsonValueKind.String || ver.GetString() != "2.0")
             {
                 return new McpFrameValidation(false, null, "Missing or invalid jsonrpc='2.0' field.");
             }

@@ -1,17 +1,43 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace RokuKit.Core;
 
-public sealed class RuntimeCliBridge
+/// <summary>
+/// Spawns the Node runtime CLI (<c>runtime/dist/cli.js</c>) and parses its <c>--json</c> output.
+/// Security properties:
+///  - arguments go through <see cref="ProcessStartInfo.ArgumentList"/> (no shell, no string concatenation) and every
+///    option value uses the <c>--name=value</c> form so a value beginning with "--" can never be parsed as a flag;
+///  - developer / signing passwords travel only in the child's environment block, never on argv;
+///  - stdout / stderr are read with hard caps; the child's stdin is closed immediately;
+///  - on timeout, cancellation, or <see cref="Dispose"/> the entire child process tree is killed, and on Windows every
+///    child is placed in a kill-on-close Job Object so no orphan survives even if the host app crashes.
+/// </summary>
+public sealed partial class RuntimeCliBridge : IDisposable
 {
+    public const int MaxStdoutChars = 32 * 1024 * 1024;
+    public const int MaxStderrChars = 1024 * 1024;
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
     };
 
+    private readonly ConcurrentDictionary<int, Process> _running = new();
+    private readonly CancellationTokenSource _lifetime = new();
+    private bool _disposed;
+
     public string NodeExecutable { get; }
     public string CliScriptPath { get; }
+
+    /// <summary>Optional override for every command timeout (used by tests / slow machines).</summary>
+    public TimeSpan? TimeoutOverride { get; set; }
+
+    /// <summary>Number of CLI child processes currently running.</summary>
+    public int RunningProcessCount => _running.Count;
 
     public RuntimeCliBridge(string? cliScriptPath = null, string? nodeExecutable = null)
     {
@@ -22,6 +48,12 @@ public sealed class RuntimeCliBridge
             ? nodeExecutable
             : ResolveNodeExecutable();
     }
+
+    [GeneratedRegex(@"^[A-Za-z0-9._-]{1,64}$", RegexOptions.CultureInvariant)]
+    private static partial Regex UsernameRegex();
+
+    [GeneratedRegex(@"[^A-Za-z0-9 _.-]", RegexOptions.CultureInvariant)]
+    private static partial Regex AppNameStripRegex();
 
     public static string ResolveCliScriptPath(string? startDirectory = null)
     {
@@ -86,25 +118,61 @@ public sealed class RuntimeCliBridge
         return "node";
     }
 
+    /// <summary>Builds a <c>--name=value</c> argument; rejects control characters that could split argv.</summary>
+    public static string Opt(string name, string value)
+    {
+        if (value.IndexOfAny(['\0', '\r', '\n']) >= 0)
+        {
+            throw new ArgumentException($"Value for --{name} contains control characters.", nameof(value));
+        }
+        return $"--{name}={value}";
+    }
+
+    /// <summary>Absolute path for positional arguments, so a path can never start with "--".</summary>
+    private static string FullPathArg(string path, string label)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new ArgumentException($"{label} is required.", label);
+        }
+        if (path.IndexOfAny(['\0', '\r', '\n']) >= 0)
+        {
+            throw new ArgumentException($"{label} contains control characters.", label);
+        }
+        return Path.GetFullPath(path);
+    }
+
+    private static string? ValidateUsername(string username)
+        => UsernameRegex().IsMatch(username ?? string.Empty) ? null : "Developer username may only contain letters, digits, '.', '_' and '-'.";
+
+    public static string SanitizeAppName(string? appName)
+    {
+        var clean = AppNameStripRegex().Replace(appName ?? string.Empty, string.Empty).Trim();
+        if (clean.Length > 64)
+        {
+            clean = clean[..64];
+        }
+        return clean.Length == 0 ? "RokuChannel" : clean;
+    }
+
     public Task<BuildResultDto> BuildChannelAsync(string projectDir, string? outZip = null, CancellationToken ct = default)
     {
-        var args = new List<string> { "build", projectDir, "--json" };
+        var args = new List<string> { "build", FullPathArg(projectDir, nameof(projectDir)), "--json" };
         if (!string.IsNullOrWhiteSpace(outZip))
         {
-            args.Add("--out");
-            args.Add(outZip);
+            args.Add(Opt("out", Path.GetFullPath(outZip)));
         }
-        return RunJsonAsync<BuildResultDto>(args, null, TimeSpan.FromSeconds(45), ct);
+        return RunJsonAsync<BuildResultDto>(args, null, TimeSpan.FromSeconds(90), ct);
     }
 
     public Task<CheckResultDto> CertCheckAsync(string projectDir, CancellationToken ct = default)
     {
-        return RunJsonAsync<CheckResultDto>(["check", projectDir, "--json"], null, TimeSpan.FromSeconds(45), ct);
+        return RunJsonAsync<CheckResultDto>(["check", FullPathArg(projectDir, nameof(projectDir)), "--json"], null, TimeSpan.FromSeconds(90), ct);
     }
 
     public Task<TestRunResultDto> RunTestsAsync(string projectDir, CancellationToken ct = default)
     {
-        return RunJsonAsync<TestRunResultDto>(["test", projectDir, "--json"], null, TimeSpan.FromSeconds(45), ct);
+        return RunJsonAsync<TestRunResultDto>(["test", FullPathArg(projectDir, nameof(projectDir)), "--json"], null, TimeSpan.FromSeconds(120), ct);
     }
 
     public async Task<SimRunResultDto> RunSimulationAsync(
@@ -116,7 +184,7 @@ public sealed class RuntimeCliBridge
         CancellationToken ct = default)
     {
         var steps = new List<Dictionary<string, object>>();
-        foreach (var rawKey in keySequence)
+        foreach (var rawKey in keySequence.Take(450))
         {
             if (RemoteKeyValidator.TryNormalizeSimulatorAction(rawKey, out var action))
             {
@@ -129,7 +197,8 @@ public sealed class RuntimeCliBridge
             ["name"] = "live-frame.png",
         });
 
-        Directory.CreateDirectory(outDir);
+        var fullOutDir = FullPathArg(outDir, nameof(outDir));
+        Directory.CreateDirectory(fullOutDir);
         var tempScript = Path.Combine(Path.GetTempPath(), $"rokukit-sim-{Guid.NewGuid():N}.json");
         try
         {
@@ -137,18 +206,14 @@ public sealed class RuntimeCliBridge
             var args = new List<string>
             {
                 "run",
-                projectDir,
-                "--script",
-                tempScript,
-                "--out-dir",
-                outDir,
-                "--width",
-                width.ToString(),
-                "--height",
-                height.ToString(),
+                FullPathArg(projectDir, nameof(projectDir)),
+                Opt("script", tempScript),
+                Opt("out-dir", fullOutDir),
+                Opt("width", Math.Clamp(width, 320, 1920).ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                Opt("height", Math.Clamp(height, 180, 1080).ToString(System.Globalization.CultureInfo.InvariantCulture)),
                 "--json",
             };
-            return await RunJsonAsync<SimRunResultDto>(args, null, TimeSpan.FromSeconds(45), ct);
+            return await RunJsonAsync<SimRunResultDto>(args, null, TimeSpan.FromSeconds(60), ct);
         }
         finally
         {
@@ -169,7 +234,7 @@ public sealed class RuntimeCliBridge
     public Task<DiscoverResultDto> DiscoverDevicesAsync(int timeoutMs = 2000, CancellationToken ct = default)
     {
         return RunJsonAsync<DiscoverResultDto>(
-            ["device", "discover", "--timeout", timeoutMs.ToString(), "--json"],
+            ["device", "discover", Opt("timeout", Math.Clamp(timeoutMs, 300, 10000).ToString(System.Globalization.CultureInfo.InvariantCulture)), "--json"],
             null,
             TimeSpan.FromSeconds(15),
             ct);
@@ -178,12 +243,12 @@ public sealed class RuntimeCliBridge
     public Task<DeviceInfoDto> GetDeviceInfoAsync(string host, int port = 8060, CancellationToken ct = default)
     {
         var validation = LanHostValidator.Validate(host);
-        if (!validation.IsAllowed)
+        if (!validation.IsAllowed || !LanHostValidator.IsValidPort(port))
         {
-            return Task.FromResult(new DeviceInfoDto { Ok = false, Host = host, Port = port, Error = validation.ErrorMessage });
+            return Task.FromResult(new DeviceInfoDto { Ok = false, Host = host, Port = port, Error = validation.ErrorMessage ?? "Invalid port." });
         }
         return RunJsonAsync<DeviceInfoDto>(
-            ["device", "info", "--host", validation.NormalizedHost, "--port", port.ToString(), "--json"],
+            ["device", "info", Opt("host", validation.NormalizedHost), Opt("port", port.ToString(System.Globalization.CultureInfo.InvariantCulture)), "--json"],
             null,
             TimeSpan.FromSeconds(15),
             ct);
@@ -192,16 +257,16 @@ public sealed class RuntimeCliBridge
     public Task<DeviceActionDto> SendDeviceKeypressAsync(string host, string key, int port = 8060, CancellationToken ct = default)
     {
         var validation = LanHostValidator.Validate(host);
-        if (!validation.IsAllowed)
+        if (!validation.IsAllowed || !LanHostValidator.IsValidPort(port))
         {
-            return Task.FromResult(new DeviceActionDto { Ok = false, Action = "keypress", Host = host, Error = validation.ErrorMessage });
+            return Task.FromResult(new DeviceActionDto { Ok = false, Action = "keypress", Host = host, Error = validation.ErrorMessage ?? "Invalid port." });
         }
         if (!RemoteKeyValidator.TryNormalizeEcpKey(key, out var safeKey))
         {
-            return Task.FromResult(new DeviceActionDto { Ok = false, Action = "keypress", Host = host, Error = $"Unsupported remote key: {key}" });
+            return Task.FromResult(new DeviceActionDto { Ok = false, Action = "keypress", Host = host, Error = "Unsupported remote key." });
         }
         return RunJsonAsync<DeviceActionDto>(
-            ["device", "keypress", "--host", validation.NormalizedHost, "--port", port.ToString(), "--key", safeKey, "--json"],
+            ["device", "keypress", Opt("host", validation.NormalizedHost), Opt("port", port.ToString(System.Globalization.CultureInfo.InvariantCulture)), Opt("key", safeKey), "--json"],
             null,
             TimeSpan.FromSeconds(15),
             ct);
@@ -216,16 +281,20 @@ public sealed class RuntimeCliBridge
         CancellationToken ct = default)
     {
         var validation = LanHostValidator.Validate(host);
-        if (!validation.IsAllowed)
+        var error = !validation.IsAllowed ? validation.ErrorMessage
+            : !LanHostValidator.IsValidPort(port) ? "Invalid port."
+            : ValidateUsername(username);
+        if (error is not null)
         {
-            return Task.FromResult(new DeviceActionDto { Ok = false, Action = "install", Host = host, Error = validation.ErrorMessage });
+            return Task.FromResult(new DeviceActionDto { Ok = false, Action = "install", Host = host, Error = error });
         }
         var env = new Dictionary<string, string> { ["ROKUKIT_DEV_PASSWORD"] = devPassword };
         return RunJsonAsync<DeviceActionDto>(
-            ["device", "install", "--host", validation.NormalizedHost, "--port", port.ToString(), "--user", username, "--zip", zipPath, "--json"],
+            ["device", "install", Opt("host", validation.NormalizedHost), Opt("port", port.ToString(System.Globalization.CultureInfo.InvariantCulture)), Opt("user", username), Opt("zip", FullPathArg(zipPath, nameof(zipPath))), "--json"],
             env,
-            TimeSpan.FromSeconds(35),
-            ct);
+            TimeSpan.FromSeconds(60),
+            ct,
+            [devPassword]);
     }
 
     public Task<DeviceActionDto> CaptureDeviceScreenshotAsync(
@@ -237,16 +306,20 @@ public sealed class RuntimeCliBridge
         CancellationToken ct = default)
     {
         var validation = LanHostValidator.Validate(host);
-        if (!validation.IsAllowed)
+        var error = !validation.IsAllowed ? validation.ErrorMessage
+            : !LanHostValidator.IsValidPort(port) ? "Invalid port."
+            : ValidateUsername(username);
+        if (error is not null)
         {
-            return Task.FromResult(new DeviceActionDto { Ok = false, Action = "screenshot", Host = host, Error = validation.ErrorMessage });
+            return Task.FromResult(new DeviceActionDto { Ok = false, Action = "screenshot", Host = host, Error = error });
         }
         var env = new Dictionary<string, string> { ["ROKUKIT_DEV_PASSWORD"] = devPassword };
         return RunJsonAsync<DeviceActionDto>(
-            ["device", "screenshot", "--host", validation.NormalizedHost, "--port", port.ToString(), "--user", username, "--out", outPath, "--json"],
+            ["device", "screenshot", Opt("host", validation.NormalizedHost), Opt("port", port.ToString(System.Globalization.CultureInfo.InvariantCulture)), Opt("user", username), Opt("out", FullPathArg(outPath, nameof(outPath))), "--json"],
             env,
-            TimeSpan.FromSeconds(25),
-            ct);
+            TimeSpan.FromSeconds(40),
+            ct,
+            [devPassword]);
     }
 
     public Task<DeviceActionDto> PackageSignedAsync(
@@ -260,9 +333,12 @@ public sealed class RuntimeCliBridge
         CancellationToken ct = default)
     {
         var validation = LanHostValidator.Validate(host);
-        if (!validation.IsAllowed)
+        var error = !validation.IsAllowed ? validation.ErrorMessage
+            : !LanHostValidator.IsValidPort(port) ? "Invalid port."
+            : ValidateUsername(username);
+        if (error is not null)
         {
-            return Task.FromResult(new DeviceActionDto { Ok = false, Action = "package", Host = host, Error = validation.ErrorMessage });
+            return Task.FromResult(new DeviceActionDto { Ok = false, Action = "package", Host = host, Error = error });
         }
         var env = new Dictionary<string, string>
         {
@@ -270,10 +346,11 @@ public sealed class RuntimeCliBridge
             ["ROKUKIT_SIGNING_PASSWORD"] = signingPassword,
         };
         return RunJsonAsync<DeviceActionDto>(
-            ["device", "package", "--host", validation.NormalizedHost, "--port", port.ToString(), "--user", username, "--app-name", appName, "--out", outPath, "--json"],
+            ["device", "package", Opt("host", validation.NormalizedHost), Opt("port", port.ToString(System.Globalization.CultureInfo.InvariantCulture)), Opt("user", username), Opt("app-name", SanitizeAppName(appName)), Opt("out", FullPathArg(outPath, nameof(outPath))), "--json"],
             env,
-            TimeSpan.FromSeconds(35),
-            ct);
+            TimeSpan.FromSeconds(60),
+            ct,
+            [devPassword, signingPassword]);
     }
 
     public Task<DeviceActionDto> ReadTelnetLogsAsync(
@@ -284,49 +361,161 @@ public sealed class RuntimeCliBridge
         CancellationToken ct = default)
     {
         var validation = LanHostValidator.Validate(host);
-        if (!validation.IsAllowed)
+        if (!validation.IsAllowed || !LanHostValidator.IsValidPort(port))
         {
-            return Task.FromResult(new DeviceActionDto { Ok = false, Action = "logs", Host = host, Error = validation.ErrorMessage });
+            return Task.FromResult(new DeviceActionDto { Ok = false, Action = "logs", Host = host, Error = validation.ErrorMessage ?? "Invalid port." });
         }
         return RunJsonAsync<DeviceActionDto>(
             [
                 "device", "logs",
-                "--host", validation.NormalizedHost,
-                "--port", port.ToString(),
-                "--duration", durationMs.ToString(),
-                "--max-lines", maxLines.ToString(),
+                Opt("host", validation.NormalizedHost),
+                Opt("port", port.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                Opt("duration", Math.Clamp(durationMs, 200, 30000).ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                Opt("max-lines", Math.Clamp(maxLines, 1, 2000).ToString(System.Globalization.CultureInfo.InvariantCulture)),
                 "--json",
             ],
             null,
-            TimeSpan.FromSeconds(20),
+            TimeSpan.FromSeconds(45),
             ct);
+    }
+
+    /// <summary>Runs an arbitrary CLI command and returns parsed JSON (exposed for diagnostics and tests).</summary>
+    public Task<T> RunRawJsonAsync<T>(IReadOnlyList<string> cliArgs, IReadOnlyDictionary<string, string>? extraEnv, TimeSpan timeout, CancellationToken ct = default, IReadOnlyList<string>? secrets = null)
+        => RunJsonAsync<T>(cliArgs, extraEnv, timeout, ct, secrets);
+
+    /// <summary>Kills every running CLI process tree (e.g. when the window closes).</summary>
+    public void KillAll()
+    {
+        foreach (var kv in _running)
+        {
+            TryKillTree(kv.Value);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        try
+        {
+            _lifetime.Cancel();
+        }
+        catch
+        {
+            // ignore
+        }
+        KillAll();
+        _lifetime.Dispose();
+    }
+
+    public static string Redact(string text, IReadOnlyList<string>? secrets)
+    {
+        if (secrets is null || string.IsNullOrEmpty(text))
+        {
+            return text;
+        }
+        foreach (var s in secrets)
+        {
+            if (!string.IsNullOrEmpty(s) && s.Length >= 2)
+            {
+                text = text.Replace(s, "[REDACTED]", StringComparison.Ordinal);
+            }
+        }
+        return text;
+    }
+
+    private static void TryKillTree(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+        }
+        catch
+        {
+            // ignore kill races (process already gone)
+        }
+    }
+
+    private static async Task<(string Text, bool Truncated)> ReadBoundedAsync(StreamReader reader, int maxChars, CancellationToken ct)
+    {
+        var sb = new StringBuilder();
+        var buffer = new char[16 * 1024];
+        var truncated = false;
+        while (true)
+        {
+            int n;
+            try
+            {
+                n = await reader.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (IOException)
+            {
+                break;
+            }
+            if (n == 0)
+            {
+                break;
+            }
+            var room = maxChars - sb.Length;
+            if (room > 0)
+            {
+                sb.Append(buffer, 0, Math.Min(n, room));
+            }
+            if (n > room)
+            {
+                truncated = true; // keep draining so the child never blocks on a full pipe
+            }
+        }
+        return (sb.ToString(), truncated);
     }
 
     private async Task<T> RunJsonAsync<T>(
         IReadOnlyList<string> cliArgs,
         IReadOnlyDictionary<string, string>? extraEnv,
         TimeSpan timeout,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlyList<string>? secrets = null)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         if (!File.Exists(CliScriptPath))
         {
             throw new FileNotFoundException($"RokuKit runtime CLI not found at {CliScriptPath}. Build runtime/ first.", CliScriptPath);
         }
 
+        var effectiveTimeout = TimeoutOverride ?? timeout;
         var psi = new ProcessStartInfo
         {
             FileName = NodeExecutable,
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
-            RedirectStandardInput = false,
+            RedirectStandardInput = true,
             CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
         };
         psi.ArgumentList.Add(CliScriptPath);
         foreach (var arg in cliArgs)
         {
             psi.ArgumentList.Add(arg);
         }
+        // Secrets are never inherited from a stale parent environment; only set when explicitly provided.
+        psi.Environment.Remove("ROKUKIT_DEV_PASSWORD");
+        psi.Environment.Remove("ROKUKIT_SIGNING_PASSWORD");
         if (extraEnv is not null)
         {
             foreach (var kv in extraEnv)
@@ -337,49 +526,87 @@ public sealed class RuntimeCliBridge
 
         using var process = new Process { StartInfo = psi };
         process.Start();
-
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        linkedCts.CancelAfter(timeout);
-
-        var stdoutTask = process.StandardOutput.ReadToEndAsync(linkedCts.Token);
-        var stderrTask = process.StandardError.ReadToEndAsync(linkedCts.Token);
+        WindowsJobObject.TryAssign(process);
+        _running[process.Id] = process;
 
         try
         {
-            await process.WaitForExitAsync(linkedCts.Token);
-        }
-        catch (OperationCanceledException)
-        {
             try
             {
-                if (!process.HasExited)
-                {
-                    process.Kill(entireProcessTree: true);
-                }
+                process.StandardInput.Close();
             }
             catch
             {
-                // ignore kill race
+                // ignore: child may have exited already
             }
-            throw;
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime.Token);
+            linkedCts.CancelAfter(effectiveTimeout);
+
+            var stdoutTask = ReadBoundedAsync(process.StandardOutput, MaxStdoutChars, linkedCts.Token);
+            var stderrTask = ReadBoundedAsync(process.StandardError, MaxStderrChars, linkedCts.Token);
+
+            try
+            {
+                await process.WaitForExitAsync(linkedCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                TryKillTree(process);
+                try
+                {
+                    process.WaitForExit(5000);
+                }
+                catch
+                {
+                    // ignore
+                }
+                await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || _lifetime.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException("RokuKit CLI command was cancelled.", ct);
+                }
+                throw new TimeoutException($"RokuKit CLI command timed out after {effectiveTimeout.TotalSeconds:0.#} s and was terminated.");
+            }
+
+            var (stdoutRaw, stdoutTruncated) = await stdoutTask.ConfigureAwait(false);
+            var (stderrRaw, _) = await stderrTask.ConfigureAwait(false);
+            var stdout = stdoutRaw.Trim();
+            var stderr = Redact(stderrRaw.Trim(), secrets);
+
+            if (stdoutTruncated)
+            {
+                throw new InvalidOperationException($"RokuKit CLI output exceeded the {MaxStdoutChars / (1024 * 1024)} MB safety limit.");
+            }
+
+            if (string.IsNullOrWhiteSpace(stdout))
+            {
+                throw new InvalidOperationException(
+                    string.IsNullOrWhiteSpace(stderr)
+                        ? $"RokuKit CLI exited with code {process.ExitCode} and produced no output."
+                        : stderr);
+            }
+
+            T? parsed;
+            try
+            {
+                parsed = JsonSerializer.Deserialize<T>(stdout, JsonOptions);
+            }
+            catch (JsonException)
+            {
+                var detail = string.IsNullOrWhiteSpace(stderr) ? string.Empty : $" {stderr}";
+                throw new InvalidOperationException($"RokuKit CLI returned malformed JSON (exit code {process.ExitCode}).{detail}");
+            }
+            if (parsed is null)
+            {
+                throw new InvalidOperationException("Failed to deserialize RokuKit CLI JSON output.");
+            }
+            return parsed;
         }
-
-        var stdout = (await stdoutTask).Trim();
-        var stderr = (await stderrTask).Trim();
-
-        if (string.IsNullOrWhiteSpace(stdout))
+        finally
         {
-            throw new InvalidOperationException(
-                string.IsNullOrWhiteSpace(stderr)
-                    ? $"RokuKit CLI exited with code {process.ExitCode} and produced no output."
-                    : stderr);
+            _running.TryRemove(process.Id, out _);
+            TryKillTree(process);
         }
-
-        var parsed = JsonSerializer.Deserialize<T>(stdout, JsonOptions);
-        if (parsed is null)
-        {
-            throw new InvalidOperationException("Failed to deserialize RokuKit CLI JSON output.");
-        }
-        return parsed;
     }
 }

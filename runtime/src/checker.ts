@@ -4,7 +4,7 @@ import * as path from "path";
 import { DiagnosticSeverity, LogLevel, ProgramBuilder } from "brighterscript";
 import { zipSync } from "fflate";
 import { parseManifestFile, readImageDimensions, resolvePkgUri } from "./manifest";
-import { findSymlinksAndEscapes, normalizePosixPath, scanPrivacyLeaks } from "./security";
+import { findSymlinksAndEscapes, normalizePosixPath, readTextFileCapped, scanPrivacyLeaks } from "./security";
 import { CertCheckRuleResult, CheckResult, DiagnosticItem, Severity } from "./types";
 
 const REQUIRED_MANIFEST_KEYS = [
@@ -45,6 +45,9 @@ const DEPRECATED_OR_PRIVATE_APIS: Array<{ pattern: RegExp; label: string }> = [
 ];
 
 const IGNORED_SCAN_DIRS = new Set([".git", "node_modules", ".staging", "dist", "tests", "test", "__tests__"]);
+/** Top-level folders that the builder actually packages (mirrors builder.ts file globs). */
+const PACKAGED_ROOT_DIRS = new Set(["source", "components", "images", "fonts", "locale"]);
+const EXCLUDED_PACKAGE_FILES = new Set(["bsconfig.json", "bslint.json", "package.json", "package-lock.json", ".gitignore", "readme.md"]);
 
 interface RawBsDiagnostic {
   code: string | number;
@@ -83,26 +86,37 @@ function collectFilesByExt(rootDir: string, exts: Set<string>, includeTests = fa
   return results;
 }
 
+/** Raw-size ceiling for zip estimation; above this the project cannot fit the 4 MB budget anyway. */
+const ESTIMATE_RAW_CAP_BYTES = 64 * 1024 * 1024;
+
 function estimateZipBytes(projectDir: string): number {
   const entries: Record<string, Uint8Array> = {};
   const resolved = path.resolve(projectDir);
-  function walk(dir: string): void {
+  let rawTotal = 0;
+  function walk(dir: string, depth: number): void {
+    if (rawTotal > ESTIMATE_RAW_CAP_BYTES) return;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
       const stat = fs.lstatSync(full);
       if (stat.isSymbolicLink()) continue;
       if (stat.isDirectory()) {
         if (IGNORED_SCAN_DIRS.has(entry.name.toLowerCase())) continue;
-        walk(full);
-      } else {
+        if (depth === 0 && !PACKAGED_ROOT_DIRS.has(entry.name.toLowerCase())) continue;
+        walk(full, depth + 1);
+      } else if (stat.isFile()) {
         const lower = entry.name.toLowerCase();
-        if (lower === "bsconfig.json" || lower === "package.json" || lower.endsWith(".zip")) continue;
+        if (depth === 0 && lower !== "manifest") continue;
+        if (EXCLUDED_PACKAGE_FILES.has(lower) || lower.endsWith(".zip") || lower.endsWith(".map")) continue;
+        if (/\.(spec|test)\.(bs|brs)$/i.test(lower)) continue;
+        rawTotal += stat.size;
+        if (rawTotal > ESTIMATE_RAW_CAP_BYTES) return; // already far beyond the 4 MB budget; stop reading
         const rel = normalizePosixPath(path.relative(resolved, full));
         entries[rel] = new Uint8Array(fs.readFileSync(full));
       }
     }
   }
-  walk(resolved);
+  walk(resolved, 0);
+  if (rawTotal > ESTIMATE_RAW_CAP_BYTES) return rawTotal;
   if (Object.keys(entries).length === 0) return 0;
   return zipSync(entries, { level: 6 }).byteLength;
 }
@@ -115,7 +129,7 @@ export async function checkChannel(projectDirInput: string): Promise<CheckResult
   let channelTitle = path.basename(projectDir);
   let estimatedBytes = 0;
 
-  if (!fs.existsSync(projectDir)) {
+  if (!fs.existsSync(projectDir) || !fs.statSync(projectDir).isDirectory()) {
     checks.push({
       id: "CERT-PROJECT-EXISTS",
       name: "Project Directory",
@@ -246,7 +260,7 @@ export async function checkChannel(projectDirInput: string): Promise<CheckResult
         continue;
       }
       const assetPath = resolvePkgUri(projectDir, uri);
-      if (!assetPath || !fs.existsSync(assetPath)) {
+      if (!assetPath || !fs.existsSync(assetPath) || !fs.statSync(assetPath).isFile()) {
         checks.push({
           id: spec.id,
           name: spec.name,
@@ -297,7 +311,7 @@ export async function checkChannel(projectDirInput: string): Promise<CheckResult
     let hasContentId = false;
     let hasMediaType = false;
     for (const sf of sourceFiles) {
-      const text = fs.readFileSync(sf, "utf8");
+      const text = readTextFileCapped(sf);
       if (/\bcontentId\b/i.test(text)) hasContentId = true;
       if (/\bmediaType\b/i.test(text)) hasMediaType = true;
     }
@@ -406,7 +420,7 @@ export async function checkChannel(projectDirInput: string): Promise<CheckResult
   const codeFiles = collectFilesByExt(projectDir, new Set([".bs", ".brs"]), false);
   const apiHits: Array<{ file: string; line: number; label: string }> = [];
   for (const cf of codeFiles) {
-    const content = fs.readFileSync(cf, "utf8");
+    const content = readTextFileCapped(cf);
     const lines = content.split(/\r?\n/);
     const rel = normalizePosixPath(path.relative(projectDir, cf));
     for (let i = 0; i < lines.length; i++) {

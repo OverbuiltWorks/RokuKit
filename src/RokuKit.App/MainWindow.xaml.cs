@@ -36,6 +36,10 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<UnitTestRow> _testRows = [];
     private readonly string? _initialTab;
     private readonly string _workspaceRoot;
+    // Per-instance scratch folder so two Studio windows never overwrite each other's frames/captures
+    private readonly string _framesDir = Path.Combine(Path.GetTempPath(), "RokuKitStudio", $"{Environment.ProcessId}-{Guid.NewGuid():N}");
+    private const int MaxSimKeyHistory = 200;
+    private string? _lastBuiltProjectDir;
 
     private int _simWidth = 1280;
     private int _simHeight = 720;
@@ -74,7 +78,34 @@ public partial class MainWindow : Window
         {
             DevicePasswordBox.Clear();
             SigningPasswordBox.Clear();
+            // Kill any in-flight CLI process tree and remove this instance's scratch files
+            _bridge.Dispose();
+            try
+            {
+                if (Directory.Exists(_framesDir))
+                {
+                    Directory.Delete(_framesDir, recursive: true);
+                }
+            }
+            catch
+            {
+                // best effort temp cleanup
+            }
         };
+    }
+
+    internal void ReportUnhandledError(Exception ex)
+    {
+        try
+        {
+            StatusText.Text = $"Unexpected error: {ex.Message}";
+            AppendSimLog($"[ERROR] {ex.GetType().Name}: {ex.Message}");
+            SetBusy(false, StatusText.Text);
+        }
+        catch
+        {
+            // UI not available (window closing); nothing else to do
+        }
     }
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
@@ -135,7 +166,7 @@ public partial class MainWindow : Window
 
     private void PopulateMcpPanel()
     {
-        McpConfigBox.Text = McpFraming.BuildClientConfigJson(_bridge.CliScriptPath, "node");
+        McpConfigBox.Text = McpFraming.BuildClientConfigJson(_bridge.CliScriptPath, "node", _workspaceRoot);
         var toolSpecs = new (string Name, string Desc)[]
         {
             ("build_channel", "Compiles BrighterScript/SceneGraph sources and packages a clean Roku .zip."),
@@ -258,6 +289,8 @@ public partial class MainWindow : Window
         {
             ProjectPathBox.Text = FormatDisplayPath(dialog.FolderName);
             _simKeyHistory.Clear();
+            _lastBuiltZip = null;
+            _lastBuiltProjectDir = null;
             UpdateSidebarManifestSummary(dialog.FolderName);
             StatusText.Text = $"Selected channel: {Path.GetFileName(dialog.FolderName)}";
         }
@@ -281,6 +314,7 @@ public partial class MainWindow : Window
             if (res.Ok)
             {
                 _lastBuiltZip = res.OutputZip;
+                _lastBuiltProjectDir = projectDir;
                 var kb = res.SizeBytes / 1024.0;
                 StatusText.Text = $"Built {Path.GetFileName(res.OutputZip)} ({res.FileCount} files, {kb:F1} KB) in {res.DurationMs} ms";
                 AppendSimLog($"[BUILD] Packed {res.FileCount} files ({kb:F1} KB) -> {res.OutputZip}");
@@ -490,7 +524,7 @@ public partial class MainWindow : Window
 
     private async void RemoteKey_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button btn || btn.Tag is not string key) return;
+        if (_isBusy || sender is not Button btn || btn.Tag is not string key) return;
         if (string.Equals(key, "Home", StringComparison.OrdinalIgnoreCase))
         {
             _simKeyHistory.Clear();
@@ -498,6 +532,10 @@ public partial class MainWindow : Window
         else
         {
             _simKeyHistory.Add(key);
+            if (_simKeyHistory.Count > MaxSimKeyHistory)
+            {
+                _simKeyHistory.RemoveRange(0, _simKeyHistory.Count - MaxSimKeyHistory);
+            }
         }
         await RefreshSimulationAsync();
     }
@@ -515,7 +553,7 @@ public partial class MainWindow : Window
         SetBusy(true, $"Rendering {_simWidth}x{_simHeight} SceneGraph frame...");
         try
         {
-            var outDir = Path.Combine(Path.GetTempPath(), "RokuKitStudioFrames");
+            var outDir = _framesDir;
             var res = await _bridge.RunSimulationAsync(projectDir, _simKeyHistory, outDir, _simWidth, _simHeight);
             if (res.Ok && res.Screenshots.Count > 0 && File.Exists(res.Screenshots[^1]))
             {
@@ -681,10 +719,17 @@ public partial class MainWindow : Window
         SetBusy(true, $"Building & sideloading channel to {check.NormalizedHost}...");
         try
         {
+            var projectDir = GetProjectDir();
             var zipPath = _lastBuiltZip;
-            if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath))
+            // Never sideload a stale zip that was built from a different project than the one selected now
+            if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath)
+                || !string.Equals(_lastBuiltProjectDir, projectDir, StringComparison.OrdinalIgnoreCase))
             {
-                var projectDir = GetProjectDir();
+                if (!Directory.Exists(projectDir))
+                {
+                    AppendDeviceLog("[BUILD FAIL] Select a valid channel project folder first.");
+                    return;
+                }
                 var built = await _bridge.BuildChannelAsync(projectDir);
                 if (!built.Ok)
                 {
@@ -693,6 +738,7 @@ public partial class MainWindow : Window
                 }
                 zipPath = built.OutputZip;
                 _lastBuiltZip = zipPath;
+                _lastBuiltProjectDir = projectDir;
             }
 
             var res = await _bridge.InstallZipAsync(check.NormalizedHost, zipPath, pass, devPort);
@@ -730,7 +776,7 @@ public partial class MainWindow : Window
         SetBusy(true, $"Capturing screenshot from {check.NormalizedHost}...");
         try
         {
-            var outPath = Path.Combine(Path.GetTempPath(), "RokuKitStudioFrames", "device-capture.jpg");
+            var outPath = Path.Combine(_framesDir, "device-capture.jpg");
             var res = await _bridge.CaptureDeviceScreenshotAsync(check.NormalizedHost, outPath, pass, devPort);
             if (res.Ok && File.Exists(outPath))
             {
@@ -869,9 +915,17 @@ public partial class MainWindow : Window
     private void CopyMcpConfigBtn_Click(object sender, RoutedEventArgs e)
     {
         var label = (sender as Button)?.Content?.ToString() ?? "MCP config";
-        Clipboard.SetText(McpConfigBox.Text);
-        McpCopyStatus.Text = $"Copied JSON configuration ({label}) to clipboard.";
-        StatusText.Text = "Copied RokuKit MCP JSON config to clipboard";
+        try
+        {
+            Clipboard.SetText(McpConfigBox.Text);
+            McpCopyStatus.Text = $"Copied JSON configuration ({label}) to clipboard.";
+            StatusText.Text = "Copied RokuKit MCP JSON config to clipboard";
+        }
+        catch (System.Runtime.InteropServices.ExternalException ex)
+        {
+            // Clipboard is locked by another application; never crash the Studio over it
+            McpCopyStatus.Text = $"Clipboard is busy ({ex.Message}). Try again.";
+        }
     }
 }
 

@@ -1,11 +1,11 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { Writable } from "stream";
 import { LogLevel, ProgramBuilder } from "brighterscript";
+import { runBrsIsolated } from "./brsSandbox";
 import { parseManifestFile } from "./manifest";
 import { renderSimulatedFramePng } from "./renderer";
-import { assertNoSymlinksOrEscapes } from "./security";
+import { assertNoSymlinksOrEscapes, assertSafeOutputPath, readTextFileCapped } from "./security";
 import {
   SimCatalogItem,
   SimRunResult,
@@ -14,13 +14,87 @@ import {
   SimStepTrace,
 } from "./types";
 
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const brs = require("brs") as {
-  execute: (
-    filenames: string[],
-    options: { root: string; stdout: Writable; stderr: Writable; componentDirs?: string[] }
-  ) => Promise<void>;
-};
+export const SIM_KEY_ACTIONS = new Set([
+  "up",
+  "down",
+  "left",
+  "right",
+  "select",
+  "ok",
+  "back",
+  "play",
+  "options",
+  "info",
+  "home",
+]);
+export const SIM_ALL_ACTIONS = new Set([...SIM_KEY_ACTIONS, "deeplink", "wait", "screenshot", "assert-text"]);
+export const MAX_SIM_STEPS = 500;
+export const MAX_SIM_SCREENSHOTS = 200;
+const MAX_ITEMS = 500;
+
+function assertSafeScriptString(value: unknown, field: string, index: number, maxLen: number): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") {
+    throw new Error(`Step #${index}: '${field}' must be a string`);
+  }
+  if (value.length > maxLen) {
+    throw new Error(`Step #${index}: '${field}' exceeds ${maxLen} characters`);
+  }
+  // Control characters (CR/LF etc.) would break out of the generated BrightScript string literal
+  if (/[\u0000-\u001f\u007f\u2028\u2029]/.test(value)) {
+    throw new Error(`Step #${index}: '${field}' contains control characters`);
+  }
+  return value;
+}
+
+/** Validates and normalizes untrusted script steps (from --script JSON or MCP arguments). */
+export function validateSimScript(raw: unknown): SimScriptStep[] {
+  if (!Array.isArray(raw)) {
+    throw new Error("Simulation script must be a JSON array of steps (or { \"steps\": [...] })");
+  }
+  if (raw.length > MAX_SIM_STEPS) {
+    throw new Error(`Simulation script has ${raw.length} steps; maximum is ${MAX_SIM_STEPS}`);
+  }
+  let shots = 0;
+  return raw.map((entry, i) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`Step #${i} must be an object with an 'action' field`);
+    }
+    const e = entry as Record<string, unknown>;
+    const action = typeof e.action === "string" ? e.action.trim().toLowerCase() : "";
+    if (!SIM_ALL_ACTIONS.has(action)) {
+      throw new Error(`Step #${i}: unsupported action '${String(e.action).slice(0, 40)}'`);
+    }
+    const step: SimScriptStep = { action: action as SimScriptStep["action"] };
+    if (action === "screenshot") {
+      shots++;
+      if (shots > MAX_SIM_SCREENSHOTS) {
+        throw new Error(`Simulation script requests more than ${MAX_SIM_SCREENSHOTS} screenshots`);
+      }
+      const name = assertSafeScriptString(e.name, "name", i, 128);
+      if (name) step.name = name;
+    } else if (action === "deeplink") {
+      step.contentId = assertSafeScriptString(e.contentId, "contentId", i, 256);
+      step.mediaType = assertSafeScriptString(e.mediaType, "mediaType", i, 64) || "movie";
+    } else if (action === "assert-text") {
+      step.text = assertSafeScriptString(e.text, "text", i, 1024);
+    } else if (action === "wait") {
+      const ms = Number(e.ms ?? 100);
+      step.ms = Number.isFinite(ms) ? Math.max(0, Math.min(5000, Math.floor(ms))) : 100;
+    }
+    return step;
+  });
+}
+
+/** Restricts a screenshot file name to a safe single path segment ending in .png. */
+export function sanitizeFrameFileName(raw: string | undefined, fallback: string): string {
+  const base = path.basename(String(raw || "").replace(/\\/g, "/"));
+  let clean = base.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "");
+  if (!clean || clean === "_") clean = fallback;
+  if (!clean.toLowerCase().endsWith(".png")) clean = `${clean}.png`;
+  if (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(clean)) clean = `frame-${clean}`;
+  return clean.slice(0, 128);
+}
 
 export interface RunSimOptions {
   projectDir: string;
@@ -29,23 +103,6 @@ export interface RunSimOptions {
   outDir?: string;
   width?: number;
   height?: number;
-}
-
-function createMemoryStream(lines: string[]): Writable {
-  let buf = "";
-  return new Writable({
-    write(chunk, _enc, cb) {
-      buf += chunk.toString("utf8");
-      const parts = buf.split(/\r?\n/);
-      buf = parts.pop() ?? "";
-      for (const p of parts) lines.push(p);
-      cb();
-    },
-    final(cb) {
-      if (buf.length > 0) lines.push(buf);
-      cb();
-    },
-  });
 }
 
 function parseSceneGraphXml(projectDir: string): {
@@ -74,7 +131,10 @@ function parseSceneGraphXml(projectDir: string): {
   };
 
   for (const xf of xmlFiles) {
-    const content = fs.readFileSync(path.join(compDir, xf), "utf8");
+    const xmlPath = path.join(compDir, xf);
+    const xmlStat = fs.lstatSync(xmlPath);
+    if (!xmlStat.isFile()) continue;
+    const content = readTextFileCapped(xmlPath, 2 * 1024 * 1024);
     const labelMatches = content.match(/<Label\b[^>]*\/?>/gi) || [];
     for (const tag of labelMatches) {
       const [x, y] = parseTranslation(parseAttr(tag, "translation"));
@@ -259,20 +319,26 @@ function hydrateStateFromJson(
 ): SimScreenState | null {
   try {
     const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-    const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
-    const items: SimCatalogItem[] = rawItems.map((entry: Record<string, unknown>, idx: number) => ({
+    if (!parsed || typeof parsed !== "object") return null;
+    const rawItems = (Array.isArray(parsed.items) ? parsed.items : []).slice(0, MAX_ITEMS);
+    const items: SimCatalogItem[] = rawItems.map((rawEntry: unknown, idx: number) => {
+      const entry = (rawEntry && typeof rawEntry === "object" ? rawEntry : {}) as Record<string, unknown>;
+      return {
       id: String(entry.id ?? `item-${idx}`),
       title: String(entry.title ?? `Item ${idx + 1}`),
       category: String(entry.category ?? "Channel"),
       mediaType: String(entry.mediaType ?? entry.mediatype ?? "movie"),
       durationSec: Number(entry.durationSec ?? entry.durationsec ?? 180),
       summary: String(entry.summary ?? ""),
-    }));
+      };
+    });
+    const rawIndex = Math.floor(Number(parsed.selectedIndex ?? parsed.selectedindex ?? 0));
+    const selectedIndex = Number.isFinite(rawIndex) ? Math.max(0, Math.min(Math.max(0, items.length - 1), rawIndex)) : 0;
     return {
       channelTitle,
       resolution,
       activeView: String(parsed.activeView ?? parsed.activeview ?? "home"),
-      selectedIndex: Number(parsed.selectedIndex ?? parsed.selectedindex ?? 0),
+      selectedIndex,
       isPlaying: Boolean(parsed.isPlaying ?? parsed.isplaying ?? false),
       showOptions: Boolean(parsed.showOptions ?? parsed.showoptions ?? false),
       showInfo: Boolean(parsed.showInfo ?? parsed.showinfo ?? false),
@@ -348,14 +414,37 @@ export async function runChannelSimulation(options: RunSimOptions): Promise<SimR
   }
 
   let steps: SimScriptStep[] = [];
-  if (options.scriptSteps) {
-    steps = options.scriptSteps;
-  } else if (options.scriptPath) {
-    const rawScript = fs.readFileSync(path.resolve(options.scriptPath), "utf8");
-    const parsedScript = JSON.parse(rawScript) as SimScriptStep[] | { steps: SimScriptStep[] };
-    steps = Array.isArray(parsedScript) ? parsedScript : parsedScript.steps || [];
-  } else {
-    steps = [{ action: "screenshot", name: "frame-initial.png" }];
+  try {
+    if (options.scriptSteps) {
+      steps = validateSimScript(options.scriptSteps);
+    } else if (options.scriptPath) {
+      const rawScript = readTextFileCapped(path.resolve(options.scriptPath), 2 * 1024 * 1024);
+      const parsedScript = JSON.parse(rawScript) as unknown;
+      const list =
+        parsedScript && typeof parsedScript === "object" && !Array.isArray(parsedScript)
+          ? (parsedScript as { steps?: unknown }).steps
+          : parsedScript;
+      steps = validateSimScript(list);
+    } else {
+      steps = [{ action: "screenshot", name: "frame-initial.png" }];
+    }
+    assertSafeOutputPath(outDir, projectDir);
+  } catch (err) {
+    return {
+      ok: false,
+      projectDir,
+      channelTitle: emptyState.channelTitle,
+      width,
+      height,
+      outDir,
+      screenshots: [],
+      steps: [],
+      screenText: [],
+      finalState: emptyState,
+      brsOutput: [],
+      durationMs: Date.now() - started,
+      error: `Invalid simulation script: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
 
   const manifest = parseManifestFile(projectDir);
@@ -368,6 +457,7 @@ export async function runChannelSimulation(options: RunSimOptions): Promise<SimR
   const brsOutput: string[] = [];
   const stepSnapshots = new Map<number, SimScreenState>();
   let initialState: SimScreenState | null = null;
+  let engineError: string | undefined;
 
   try {
     await builder.run({
@@ -394,7 +484,7 @@ export async function runChannelSimulation(options: RunSimOptions): Promise<SimR
     }
 
     // Check if channel exposes BrightScript navigation logic (createNavigationState + handleRemoteKey)
-    const combinedLibText = libFiles.map((f) => fs.readFileSync(f, "utf8")).join("\n");
+    const combinedLibText = libFiles.map((f) => readTextFileCapped(f)).join("\n");
     const hasNavLogic =
       /function\s+createNavigationState/i.test(combinedLibText) &&
       /function\s+handleRemoteKey/i.test(combinedLibText);
@@ -408,19 +498,13 @@ export async function runChannelSimulation(options: RunSimOptions): Promise<SimR
       const driverPath = path.join(stagingDir, "__rokukit_sim_driver.brs");
       fs.writeFileSync(driverPath, buildBrsDriverScript(steps), "utf8");
 
-      const stdoutLines: string[] = [];
-      const stderrLines: string[] = [];
-      const outStream = createMemoryStream(stdoutLines);
-      const errStream = createMemoryStream(stderrLines);
-
-      await brs.execute([...libFiles, driverPath], {
-        root: stagingDir,
-        stdout: outStream,
-        stderr: errStream,
-      });
-
-      outStream.end();
-      errStream.end();
+      const exec = await runBrsIsolated([...libFiles, driverPath], stagingDir);
+      const stdoutLines = exec.stdout;
+      const stderrLines = exec.stderr;
+      if (exec.error) {
+        engineError = exec.error;
+        brsOutput.push(`[error] ${exec.error}`);
+      }
 
       for (const line of stdoutLines) {
         const t = line.trim();
@@ -441,9 +525,30 @@ export async function runChannelSimulation(options: RunSimOptions): Promise<SimR
         brsOutput.push(...stderrLines.map((e) => `[stderr] ${e}`));
       }
     }
+  } catch (err) {
+    engineError = err instanceof Error ? err.message : String(err);
+    brsOutput.push(`[error] ${engineError}`);
   } finally {
     builder.dispose();
     fs.rmSync(stagingDir, { recursive: true, force: true });
+  }
+
+  if (engineError && /time limit/i.test(engineError)) {
+    return {
+      ok: false,
+      projectDir,
+      channelTitle,
+      width,
+      height,
+      outDir,
+      screenshots: [],
+      steps: [],
+      screenText: [],
+      finalState: { ...emptyState, channelTitle },
+      brsOutput,
+      durationMs: Date.now() - started,
+      error: engineError,
+    };
   }
 
   let currentState: SimScreenState =
@@ -498,9 +603,8 @@ export async function runChannelSimulation(options: RunSimOptions): Promise<SimR
 
     if (step.action === "screenshot") {
       shotCounter++;
-      const safeBase = path.basename(step.name || `frame-${String(shotCounter).padStart(2, "0")}.png`);
-      const fileName = safeBase.toLowerCase().endsWith(".png") ? safeBase : `${safeBase}.png`;
-      const outPath = path.join(outDir, fileName);
+      const fileName = sanitizeFrameFileName(step.name, `frame-${String(shotCounter).padStart(2, "0")}.png`);
+      const outPath = assertSafeOutputPath(path.join(outDir, fileName), projectDir);
       const pngBuffer = renderSimulatedFramePng(currentState, width, height);
       fs.writeFileSync(outPath, pngBuffer);
       screenshots.push(outPath);

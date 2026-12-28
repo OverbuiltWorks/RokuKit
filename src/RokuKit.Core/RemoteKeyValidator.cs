@@ -35,7 +35,8 @@ public static partial class RemoteKeyValidator
         ["PowerOff"] = "PowerOff",
     };
 
-    [GeneratedRegex(@"^Lit_[A-Za-z0-9%._~-]{1,6}$", RegexOptions.CultureInvariant)]
+    // Lit_ + one unreserved ASCII char, or Lit_ + 1-4 percent-encoded bytes (one UTF-8 character). Mirrors runtime/src/device.ts.
+    [GeneratedRegex(@"^Lit_(?:[A-Za-z0-9._~-]|(?:%[0-9A-Fa-f]{2}){1,4})$", RegexOptions.CultureInvariant)]
     private static partial Regex LiteralKeyRegex();
 
     public static bool TryNormalizeEcpKey(string? rawKey, out string canonicalKey)

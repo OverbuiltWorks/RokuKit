@@ -1,18 +1,13 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { Writable } from "stream";
 import { DiagnosticSeverity, LogLevel, ProgramBuilder } from "brighterscript";
-import { assertNoSymlinksOrEscapes, normalizePosixPath } from "./security";
+import { runBrsIsolated } from "./brsSandbox";
+import { assertNoSymlinksOrEscapes, normalizePosixPath, readTextFileCapped } from "./security";
 import { TestCaseResult, TestRunResult } from "./types";
 
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const brs = require("brs") as {
-  execute: (
-    filenames: string[],
-    options: { root: string; stdout: Writable; stderr: Writable; componentDirs?: string[] }
-  ) => Promise<void>;
-};
+/** Upper bound on discovered test cases per run (bounded work for hostile projects). */
+const MAX_TEST_CASES = 2000;
 
 const HARNESS_BRS = `' RokuKit local BrightScript unit test assertion harness
 sub __rkInitState()
@@ -76,28 +71,6 @@ function __rkToStr(val as dynamic) as string
 end function
 `;
 
-function createMemoryStream(lines: string[]): Writable {
-  let buffer = "";
-  return new Writable({
-    write(chunk, _encoding, callback) {
-      buffer += chunk.toString("utf8");
-      const parts = buffer.split(/\r?\n/);
-      buffer = parts.pop() ?? "";
-      for (const p of parts) {
-        lines.push(p);
-      }
-      callback();
-    },
-    final(callback) {
-      if (buffer.length > 0) {
-        lines.push(buffer);
-        buffer = "";
-      }
-      callback();
-    },
-  });
-}
-
 function walkFiles(dir: string, exts: Set<string>): string[] {
   const out: string[] = [];
   if (!fs.existsSync(dir)) return out;
@@ -116,7 +89,7 @@ function walkFiles(dir: string, exts: Set<string>): string[] {
 }
 
 function discoverTestFunctions(brsFile: string): string[] {
-  const content = fs.readFileSync(brsFile, "utf8");
+  const content = readTextFileCapped(brsFile);
   const matches: string[] = [];
   const regex = /^\s*(?:sub|function)\s+(Test[A-Za-z0-9_]*)\s*\(\s*\)/gim;
   let m: RegExpExecArray | null;
@@ -165,6 +138,34 @@ export async function runUnitTests(projectDirInput: string): Promise<TestRunResu
   const builder = new ProgramBuilder();
 
   try {
+    return await runUnitTestsInStaging(projectDir, stagingDir, builder, started, allStdout, allStderr, testResults);
+  } catch (err) {
+    return {
+      ok: false,
+      projectDir,
+      summary: { total: 0, passed: 0, failed: 0, assertions: 0 },
+      tests: testResults,
+      stdout: allStdout,
+      stderr: allStderr,
+      durationMs: Date.now() - started,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    builder.dispose();
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  }
+}
+
+async function runUnitTestsInStaging(
+  projectDir: string,
+  stagingDir: string,
+  builder: ProgramBuilder,
+  started: number,
+  allStdout: string[],
+  allStderr: string[],
+  testResults: TestCaseResult[]
+): Promise<TestRunResult> {
+  {
     // Transpile source/ and tests/ BrighterScript (.bs) + copy .brs files into staging
     await builder.run({
       cwd: projectDir,
@@ -246,7 +247,7 @@ export async function runUnitTests(projectDirInput: string): Promise<TestRunResu
       const relFile = normalizePosixPath(path.relative(stagingDir, tf));
       const fns = discoverTestFunctions(tf);
       for (const fnName of fns) {
-        discoveredCases.push({ file: tf, relFile, fnName });
+        if (discoveredCases.length < MAX_TEST_CASES) discoveredCases.push({ file: tf, relFile, fnName });
       }
     }
 
@@ -287,27 +288,20 @@ export async function runUnitTests(projectDirInput: string): Promise<TestRunResu
       ].join("\n");
       fs.writeFileSync(runnerPath, runnerCode, "utf8");
 
-      const caseStdout: string[] = [];
-      const caseStderr: string[] = [];
-      const stdoutStream = createMemoryStream(caseStdout);
-      const stderrStream = createMemoryStream(caseStderr);
-
       let passed = false;
       let assertions = 0;
       let failureMessage: string | undefined;
       const userPrints: string[] = [];
 
       try {
-        await brs.execute([harnessPath, ...libraryBrsFiles, tc.file, runnerPath], {
-          root: stagingDir,
-          stdout: stdoutStream,
-          stderr: stderrStream,
-        });
-
-        stdoutStream.end();
-        stderrStream.end();
+        const exec = await runBrsIsolated([harnessPath, ...libraryBrsFiles, tc.file, runnerPath], stagingDir);
+        const caseStdout = exec.stdout;
+        const caseStderr = exec.stderr;
 
         const failures: string[] = [];
+        if (exec.error) {
+          failures.push(exec.error);
+        }
         for (const line of caseStdout) {
           const trimmed = line.trim();
           if (trimmed.startsWith("__RK_ASSERT_COUNT__=")) {
@@ -327,6 +321,10 @@ export async function runUnitTests(projectDirInput: string): Promise<TestRunResu
           allStderr.push(...caseStderr);
           passed = false;
           failures.push(...caseStderr);
+        }
+        if (exec.error) {
+          passed = false;
+          allStderr.push(exec.error);
         }
         if (failures.length > 0) {
           failureMessage = failures.join(" | ");
@@ -366,8 +364,5 @@ export async function runUnitTests(projectDirInput: string): Promise<TestRunResu
       stderr: allStderr,
       durationMs: Date.now() - started,
     };
-  } finally {
-    builder.dispose();
-    fs.rmSync(stagingDir, { recursive: true, force: true });
   }
 }

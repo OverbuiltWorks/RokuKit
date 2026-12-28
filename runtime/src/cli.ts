@@ -53,6 +53,21 @@ function flagStr(flags: Record<string, string | boolean>, key: string): string |
   return typeof v === "string" ? v : undefined;
 }
 
+/**
+ * Reads a secret flag. Prefers the environment variable (not visible in process listings / ETW process-start
+ * events). A --password value on argv still works for manual use but triggers a warning on stderr.
+ */
+function secretFlag(flags: Record<string, string | boolean>, key: string, envName: string): string {
+  const fromEnv = process.env[envName];
+  const fromArgv = flagStr(flags, key);
+  if (fromArgv) {
+    process.stderr.write(
+      `WARN: --${key} on the command line is visible to other processes; prefer the ${envName} environment variable.\n`
+    );
+  }
+  return fromArgv || fromEnv || "";
+}
+
 function flagNum(flags: Record<string, string | boolean>, key: string): number | undefined {
   const s = flagStr(flags, key);
   if (s === undefined) return undefined;
@@ -240,7 +255,7 @@ async function main(): Promise<void> {
         port: flagNum(flags, "port") ?? 80,
         zipPath: flagStr(flags, "zip") || "",
         username: flagStr(flags, "user") || "rokudev",
-        password: flagStr(flags, "password") || process.env.ROKUKIT_DEV_PASSWORD || "",
+        password: secretFlag(flags, "password", "ROKUKIT_DEV_PASSWORD"),
       });
       if (asJson) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       else process.stdout.write(`${result.ok ? result.message : `Error: ${result.error}`}\n`);
@@ -253,7 +268,7 @@ async function main(): Promise<void> {
         port: flagNum(flags, "port") ?? 80,
         outPath: flagStr(flags, "out") || "device-screenshot.jpg",
         username: flagStr(flags, "user") || "rokudev",
-        password: flagStr(flags, "password") || process.env.ROKUKIT_DEV_PASSWORD || "",
+        password: secretFlag(flags, "password", "ROKUKIT_DEV_PASSWORD"),
       });
       if (asJson) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       else process.stdout.write(`${result.ok ? result.message : `Error: ${result.error}`}\n`);
@@ -266,8 +281,8 @@ async function main(): Promise<void> {
         port: flagNum(flags, "port") ?? 80,
         appName: flagStr(flags, "app-name") || "RokuChannel",
         username: flagStr(flags, "user") || "rokudev",
-        password: flagStr(flags, "password") || process.env.ROKUKIT_DEV_PASSWORD || "",
-        signingPassword: flagStr(flags, "signing-password") || process.env.ROKUKIT_SIGNING_PASSWORD || "",
+        password: secretFlag(flags, "password", "ROKUKIT_DEV_PASSWORD"),
+        signingPassword: secretFlag(flags, "signing-password", "ROKUKIT_SIGNING_PASSWORD"),
         outPath: flagStr(flags, "out") || "channel.pkg",
       });
       if (asJson) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
@@ -304,7 +319,20 @@ async function main(): Promise<void> {
   process.exit(2);
 }
 
+function describeError(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (Array.isArray(err)) return err.map(describeError).join("; ");
+  if (err && typeof err === "object" && typeof (err as { message?: unknown }).message === "string") {
+    return (err as { message: string }).message;
+  }
+  try {
+    return typeof err === "object" ? JSON.stringify(err) : String(err);
+  } catch {
+    return String(err);
+  }
+}
+
 main().catch((err) => {
-  process.stderr.write(`Fatal error: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.stderr.write(`Fatal error: ${describeError(err)}\n`);
   process.exit(1);
 });

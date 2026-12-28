@@ -5,6 +5,7 @@ import { DiagnosticSeverity, LogLevel, ProgramBuilder } from "brighterscript";
 import { zipSync } from "fflate";
 import {
   assertNoSymlinksOrEscapes,
+  assertSafeOutputPath,
   normalizePosixPath,
   scanPrivacyLeaks,
   validateZipEntryPath,
@@ -105,6 +106,13 @@ export async function buildChannel(options: BuildOptions): Promise<BuildResult> 
   }
 
   try {
+    if (!fs.statSync(projectDir).isDirectory()) {
+      throw new Error(`Project path is not a directory: ${projectDir}`);
+    }
+    if (!outputZip.toLowerCase().endsWith(".zip")) {
+      throw new Error(`Output package path must end with .zip: ${path.basename(outputZip)}`);
+    }
+    assertSafeOutputPath(outputZip, projectDir);
     assertNoSymlinksOrEscapes(projectDir);
   } catch (err) {
     return {
@@ -233,6 +241,8 @@ export async function buildChannel(options: BuildOptions): Promise<BuildResult> 
 
     const zipped = zipSync(zipEntries, { level: 6 });
     fs.mkdirSync(path.dirname(outputZip), { recursive: true });
+    // Re-check right before writing: the destination must not have become a link while compiling
+    assertSafeOutputPath(outputZip, projectDir);
     fs.writeFileSync(outputZip, zipped);
 
     const maxBytes = 4 * 1024 * 1024;

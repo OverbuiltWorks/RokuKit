@@ -8,7 +8,7 @@ public sealed record HostValidationResult(bool IsAllowed, string NormalizedHost,
 
 public static partial class LanHostValidator
 {
-    private static readonly char[] ForbiddenHostChars = ['/', '\\', '?', '#', '@', ' ', '\t', '\r', '\n'];
+    private static readonly char[] ForbiddenHostChars = ['/', '\\', '?', '#', '@', '%', ' ', '\t', '\r', '\n', '\0'];
 
     [GeneratedRegex(@"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.local$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex LocalMdnsRegex();
@@ -39,26 +39,15 @@ public static partial class LanHostValidator
 
         if (IPAddress.TryParse(host, out var ip))
         {
+            if (ip.AddressFamily == AddressFamily.InterNetworkV6 && ip.IsIPv4MappedToIPv6)
+            {
+                // ::ffff:a.b.c.d is validated (and normalized) as the embedded IPv4 address
+                ip = ip.MapToIPv4();
+            }
+
             if (ip.AddressFamily == AddressFamily.InterNetwork)
             {
-                var b = ip.GetAddressBytes();
-                if (b[0] == 169 && b[1] == 254)
-                {
-                    return new HostValidationResult(false, string.Empty, "Refusing link-local/metadata IP range (169.254.0.0/16).");
-                }
-                if (b[0] == 0)
-                {
-                    return new HostValidationResult(false, string.Empty, "Refusing unspecified IP range (0.0.0.0/8).");
-                }
-                var isAllowedV4 =
-                    b[0] == 127
-                    || b[0] == 10
-                    || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
-                    || (b[0] == 192 && b[1] == 168);
-
-                return isAllowedV4
-                    ? new HostValidationResult(true, ip.ToString(), null)
-                    : new HostValidationResult(false, string.Empty, $"Refusing public or non-LAN IP address ({ip}).");
+                return ValidateIpv4(ip);
             }
 
             if (ip.AddressFamily == AddressFamily.InterNetworkV6)
@@ -82,6 +71,28 @@ public static partial class LanHostValidator
             false,
             string.Empty,
             "Only RFC1918 LAN IPs (192.168.x.x, 10.x.x.x, 172.16-31.x.x), localhost, or *.local hosts are allowed.");
+    }
+
+    private static HostValidationResult ValidateIpv4(IPAddress ip)
+    {
+        var b = ip.GetAddressBytes();
+        if (b[0] == 169 && b[1] == 254)
+        {
+            return new HostValidationResult(false, string.Empty, "Refusing link-local/metadata IP range (169.254.0.0/16).");
+        }
+        if (b[0] == 0)
+        {
+            return new HostValidationResult(false, string.Empty, "Refusing unspecified IP range (0.0.0.0/8).");
+        }
+        var isAllowedV4 =
+            b[0] == 127
+            || b[0] == 10
+            || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
+            || (b[0] == 192 && b[1] == 168);
+
+        return isAllowedV4
+            ? new HostValidationResult(true, ip.ToString(), null)
+            : new HostValidationResult(false, string.Empty, $"Refusing public or non-LAN IP address ({ip}).");
     }
 
     public static bool IsValidPort(int port) => port is >= 1 and <= 65535;

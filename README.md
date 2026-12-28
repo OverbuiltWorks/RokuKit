@@ -53,11 +53,23 @@ Launch `src\RokuKit.App\bin\Release\net10.0-windows\RokuKit.App.exe` to open the
   "mcpServers": {
     "rokukit": {
       "command": "node",
-      "args": ["<path-to-RokuKit>/runtime/dist/cli.js", "mcp"]
+      "args": ["<path-to-RokuKit>/runtime/dist/cli.js", "mcp"],
+      "env": { "ROKUKIT_MCP_ROOTS": "<path-to-your-channels>" }
     }
   }
 }
 ```
+
+Every MCP tool path (`projectDir`, `outZip`, `outDir`, `zipPath`) must resolve inside `ROKUKIT_MCP_ROOTS` (separate multiple folders with `;` on Windows). When unset, the server's working directory is the only allowed root.
+
+## Environment Variables
+
+| Variable | Purpose |
+| --- | --- |
+| `ROKUKIT_DEV_PASSWORD` | Roku developer password. Preferred over `--password`, which is visible to other processes. |
+| `ROKUKIT_SIGNING_PASSWORD` | Hardware signing password for `device package`. |
+| `ROKUKIT_MCP_ROOTS` | Folders the MCP server may read and write. |
+| `ROKUKIT_BRS_TIMEOUT_MS` | Time limit per BrightScript run in `test` / `run` (default 15000). |
 
 ## License
 

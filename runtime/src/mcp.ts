@@ -1,3 +1,5 @@
+import * as fs from "fs";
+import * as path from "path";
 import { buildChannel } from "./builder";
 import { checkChannel } from "./checker";
 import {
@@ -10,7 +12,7 @@ import { runChannelSimulation } from "./simulator";
 import { runUnitTests } from "./tester";
 import { SimScriptStep } from "./types";
 
-const MAX_LINE_BYTES = 2 * 1024 * 1024;
+export const MAX_LINE_BYTES = 2 * 1024 * 1024;
 const PROTOCOL_VERSION = "2024-11-05";
 const SERVER_INFO = { name: "rokukit", version: "0.1.0" };
 
@@ -143,56 +145,145 @@ function sendError(id: string | number | null, code: number, message: string): v
   writeJsonRpc({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
+/**
+ * Directories the MCP server may read from / write to. Set ROKUKIT_MCP_ROOTS to a path-delimited list
+ * (";" on Windows, ":" elsewhere). Defaults to the server's working directory. Every path argument must
+ * resolve (after following links) inside one of these roots.
+ */
+export function getMcpAllowedRoots(): string[] {
+  const raw = process.env.ROKUKIT_MCP_ROOTS;
+  const list = raw && raw.trim() ? raw.split(path.delimiter) : [process.cwd()];
+  return list
+    .map((r) => r.trim())
+    .filter(Boolean)
+    .map((r) => {
+      const abs = path.resolve(r);
+      try {
+        return fs.realpathSync(abs);
+      } catch {
+        return abs;
+      }
+    });
+}
+
+function realpathOfNearestExisting(target: string): string {
+  let cursor = path.resolve(target);
+  const tail: string[] = [];
+  while (!fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    tail.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+  let real = cursor;
+  try {
+    real = fs.realpathSync(cursor);
+  } catch {
+    // keep lexical path
+  }
+  return path.join(real, ...tail);
+}
+
+function isWithin(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/** Validates an MCP path argument against the allowed roots. Throws with a clear message when outside. */
+export function assertMcpPathAllowed(value: unknown, label: string, opts: { requiredExt?: string } = {}): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`'${label}' must be a non-empty string path`);
+  }
+  if (value.length > 4096 || /[\0\r\n]/.test(value)) {
+    throw new Error(`'${label}' contains invalid characters`);
+  }
+  const resolved = path.resolve(value);
+  if (opts.requiredExt && !resolved.toLowerCase().endsWith(opts.requiredExt)) {
+    throw new Error(`'${label}' must end with ${opts.requiredExt}`);
+  }
+  const real = realpathOfNearestExisting(resolved);
+  const roots = getMcpAllowedRoots();
+  if (!roots.some((r) => isWithin(r, real))) {
+    throw new Error(
+      `'${label}' is outside the allowed MCP workspace roots. Set ROKUKIT_MCP_ROOTS to permit additional directories.`
+    );
+  }
+  return resolved;
+}
+
+function optNumber(v: unknown, fallback: number): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+}
+
+function optString(v: unknown, label: string, maxLen = 256): string | undefined {
+  if (v === undefined || v === null || v === "") return undefined;
+  if (typeof v !== "string" || v.length > maxLen) {
+    throw new Error(`'${label}' must be a string of at most ${maxLen} characters`);
+  }
+  return v;
+}
+
 async function dispatchTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   switch (name) {
     case "build_channel":
       return buildChannel({
-        projectDir: String(args.projectDir || ""),
-        outZip: args.outZip ? String(args.outZip) : undefined,
+        projectDir: assertMcpPathAllowed(args.projectDir, "projectDir"),
+        outZip: args.outZip !== undefined && args.outZip !== "" ? assertMcpPathAllowed(args.outZip, "outZip", { requiredExt: ".zip" }) : undefined,
       });
     case "cert_check":
-      return checkChannel(String(args.projectDir || ""));
+      return checkChannel(assertMcpPathAllowed(args.projectDir, "projectDir"));
     case "run_tests":
-      return runUnitTests(String(args.projectDir || ""));
-    case "run_channel_script":
+      return runUnitTests(assertMcpPathAllowed(args.projectDir, "projectDir"));
+    case "run_channel_script": {
+      if (args.steps !== undefined && !Array.isArray(args.steps)) {
+        throw new Error("'steps' must be an array");
+      }
+      const projectDir = assertMcpPathAllowed(args.projectDir, "projectDir");
       return runChannelSimulation({
-        projectDir: String(args.projectDir || ""),
+        projectDir,
         scriptSteps: Array.isArray(args.steps) ? (args.steps as SimScriptStep[]) : undefined,
-        outDir: args.outDir ? String(args.outDir) : undefined,
+        outDir: args.outDir !== undefined && args.outDir !== "" ? assertMcpPathAllowed(args.outDir, "outDir") : undefined,
         width: typeof args.width === "number" ? args.width : undefined,
         height: typeof args.height === "number" ? args.height : undefined,
       });
+    }
     case "device_info":
-      return getDeviceInfo(String(args.host || ""), typeof args.port === "number" ? args.port : 8060);
+      return getDeviceInfo(String(optString(args.host, "host") ?? ""), optNumber(args.port, 8060));
     case "device_install":
       return installChannelOnDevice({
-        host: String(args.host || ""),
-        port: typeof args.port === "number" ? args.port : 80,
-        zipPath: String(args.zipPath || ""),
-        username: args.username ? String(args.username) : "rokudev",
-        password: args.password ? String(args.password) : process.env.ROKUKIT_DEV_PASSWORD || "",
+        host: String(optString(args.host, "host") ?? ""),
+        port: optNumber(args.port, 80),
+        zipPath: assertMcpPathAllowed(args.zipPath, "zipPath", { requiredExt: ".zip" }),
+        username: optString(args.username, "username", 64) ?? "rokudev",
+        password: optString(args.password, "password", 256) ?? process.env.ROKUKIT_DEV_PASSWORD ?? "",
       });
     case "device_keypress":
       return sendDeviceKeypress(
-        String(args.host || ""),
-        String(args.key || ""),
-        typeof args.port === "number" ? args.port : 8060
+        String(optString(args.host, "host") ?? ""),
+        String(optString(args.key, "key", 32) ?? ""),
+        optNumber(args.port, 8060)
       );
     case "device_logs":
       return readDeviceTelnetLogs({
-        host: String(args.host || ""),
-        port: typeof args.port === "number" ? args.port : 8085,
-        durationMs: typeof args.durationMs === "number" ? args.durationMs : 3000,
-        maxLines: typeof args.maxLines === "number" ? args.maxLines : 200,
+        host: String(optString(args.host, "host") ?? ""),
+        port: optNumber(args.port, 8085),
+        durationMs: optNumber(args.durationMs, 3000),
+        maxLines: optNumber(args.maxLines, 200),
       });
     default:
-      throw new Error(`Unknown MCP tool: ${name}`);
+      throw new Error(`Unknown MCP tool: ${String(name).slice(0, 64)}`);
   }
 }
 
-async function handleRequest(req: JsonRpcRequest): Promise<void> {
-  const hasId = req.id !== undefined && req.id !== null;
-  const id = req.id ?? null;
+async function handleRequest(raw: unknown): Promise<void> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    sendError(null, -32600, "Invalid JSON-RPC 2.0 request (expected a single request object)");
+    return;
+  }
+  const req = raw as JsonRpcRequest;
+  const validId = typeof req.id === "string" || typeof req.id === "number";
+  const hasId = validId;
+  const id = validId ? (req.id as string | number) : null;
 
   if (req.jsonrpc !== "2.0" || typeof req.method !== "string") {
     if (hasId) sendError(id, -32600, "Invalid JSON-RPC 2.0 request");
@@ -225,11 +316,17 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
   }
 
   if (req.method === "tools/call") {
-    const params = req.params || {};
-    const toolName = String(params.name || "");
-    const toolArgs = (params.arguments && typeof params.arguments === "object"
-      ? params.arguments
-      : {}) as Record<string, unknown>;
+    const params = (req.params && typeof req.params === "object" && !Array.isArray(req.params) ? req.params : {}) as Record<string, unknown>;
+    if (typeof params.name !== "string" || !params.name) {
+      if (hasId) sendError(id, -32602, "Invalid params: 'name' must be a tool name string");
+      return;
+    }
+    const toolName = params.name;
+    if (params.arguments !== undefined && (typeof params.arguments !== "object" || params.arguments === null || Array.isArray(params.arguments))) {
+      if (hasId) sendError(id, -32602, "Invalid params: 'arguments' must be an object");
+      return;
+    }
+    const toolArgs = (params.arguments ?? {}) as Record<string, unknown>;
 
     try {
       const data = await dispatchTool(toolName, toolArgs);
@@ -257,57 +354,98 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
 }
 
 export async function startMcpServer(): Promise<void> {
-  // Ensure no accidental console.log corrupts JSON-RPC stdout framing
-  console.log = (...args: unknown[]) => {
+  // Ensure no accidental console output corrupts JSON-RPC stdout framing: every console channel -> stderr.
+  const toStderr = (...args: unknown[]) => {
     process.stderr.write(`${args.map(String).join(" ")}\n`);
   };
+  console.log = toStderr;
+  console.info = toStderr;
+  console.debug = toStderr;
+  console.warn = toStderr;
+  console.trace = toStderr;
 
-  let buffer = Buffer.alloc(0);
+  let chunks: Buffer[] = [];
+  let pendingBytes = 0;
+  let discarding = false;
   let pending = Promise.resolve();
 
   const processLine = (lineBuf: Buffer) => {
     const line = lineBuf.toString("utf8").trim();
     if (!line) return;
     pending = pending.then(async () => {
+      let req: unknown;
       try {
-        const req = JSON.parse(line) as JsonRpcRequest;
-        await handleRequest(req);
+        req = JSON.parse(line);
       } catch {
         sendError(null, -32700, "Parse error: invalid JSON");
+        return;
+      }
+      try {
+        await handleRequest(req);
+      } catch (err) {
+        sendError(null, -32603, `Internal error: ${err instanceof Error ? err.message : String(err)}`);
       }
     });
   };
 
-  await new Promise<void>((resolve) => {
-    process.stdin.on("data", (chunk: Buffer) => {
-      buffer = Buffer.concat([buffer, chunk]);
-      if (buffer.length > MAX_LINE_BYTES) {
-        sendError(null, -32600, "Input frame exceeded 2 MB limit");
-        buffer = Buffer.alloc(0);
+  const onChunk = (chunk: Buffer) => {
+    let start = 0;
+    while (start < chunk.length) {
+      const nl = chunk.indexOf(0x0a, start);
+      if (nl === -1) {
+        const rest = chunk.subarray(start);
+        if (discarding) return;
+        if (pendingBytes + rest.length > MAX_LINE_BYTES) {
+          // Oversized frame: report once, drop everything up to the next newline (the tail of an oversized
+          // frame is NEVER parsed as a fresh request, which would allow request smuggling).
+          sendError(null, -32600, "Input frame exceeded 2 MB limit");
+          chunks = [];
+          pendingBytes = 0;
+          discarding = true;
+          return;
+        }
+        chunks.push(rest);
+        pendingBytes += rest.length;
         return;
       }
-
-      let nl = buffer.indexOf(0x0a);
-      while (nl !== -1) {
-        const lineBuf = buffer.subarray(0, nl);
-        buffer = buffer.subarray(nl + 1);
-        processLine(lineBuf);
-        nl = buffer.indexOf(0x0a);
+      const piece = chunk.subarray(start, nl);
+      start = nl + 1;
+      if (discarding) {
+        discarding = false; // end of the oversized frame
+        continue;
       }
-    });
+      if (pendingBytes + piece.length > MAX_LINE_BYTES) {
+        sendError(null, -32600, "Input frame exceeded 2 MB limit");
+        chunks = [];
+        pendingBytes = 0;
+        continue;
+      }
+      chunks.push(piece);
+      const line = Buffer.concat(chunks);
+      chunks = [];
+      pendingBytes = 0;
+      processLine(line);
+    }
+  };
 
+  await new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      pending.finally(() => resolve());
+    };
+    process.stdin.on("data", (chunk: Buffer | string) => onChunk(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
     process.stdin.on("end", () => {
-      if (buffer.length > 0) {
-        processLine(buffer);
-        buffer = Buffer.alloc(0);
+      if (!discarding && pendingBytes > 0) {
+        processLine(Buffer.concat(chunks));
       }
-      pending.finally(() => resolve());
+      chunks = [];
+      pendingBytes = 0;
+      finish();
     });
-
-    process.stdin.on("error", () => {
-      pending.finally(() => resolve());
-    });
-
+    process.stdin.on("error", finish);
+    process.stdin.on("close", finish);
     process.stdin.resume();
   });
 }

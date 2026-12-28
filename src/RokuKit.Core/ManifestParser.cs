@@ -20,6 +20,8 @@ public sealed record StaticManifestAudit(
 
 public static class ManifestParser
 {
+    public const int MaxManifestBytes = 1024 * 1024;
+
     public static readonly string[] RequiredKeys =
     [
         "title",
@@ -50,7 +52,7 @@ public static class ManifestParser
             {
                 continue;
             }
-            var key = trimmed[..eq].Trim();
+            var key = trimmed[..eq].Trim().TrimStart('\uFEFF');
             var val = trimmed[(eq + 1)..].Trim();
             entries[key] = val;
         }
@@ -78,6 +80,12 @@ public static class ManifestParser
         {
             throw new FileNotFoundException("Manifest file not found.", manifestPath);
         }
+        var info = new FileInfo(manifestPath);
+        if (info.Length > MaxManifestBytes)
+        {
+            throw new InvalidDataException($"Manifest exceeds the {MaxManifestBytes / 1024} KB safety limit.");
+        }
+        // File.ReadAllText strips a UTF-8 BOM automatically
         return ParseText(File.ReadAllText(manifestPath));
     }
 
@@ -131,9 +139,18 @@ public static class ManifestParser
         if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47
             && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A)
         {
-            var width = (int)BinaryPrimitives.ReadUInt32BigEndian(bytes.Slice(16, 4));
-            var height = (int)BinaryPrimitives.ReadUInt32BigEndian(bytes.Slice(20, 4));
-            return new ImageHeaderInfo("png", width, height);
+            // First chunk must be IHDR; reject zero or >int.MaxValue dimensions (would overflow to negative ints)
+            if (bytes[12] != (byte)'I' || bytes[13] != (byte)'H' || bytes[14] != (byte)'D' || bytes[15] != (byte)'R')
+            {
+                return null;
+            }
+            var rawWidth = BinaryPrimitives.ReadUInt32BigEndian(bytes.Slice(16, 4));
+            var rawHeight = BinaryPrimitives.ReadUInt32BigEndian(bytes.Slice(20, 4));
+            if (rawWidth == 0 || rawHeight == 0 || rawWidth > int.MaxValue || rawHeight > int.MaxValue)
+            {
+                return null;
+            }
+            return new ImageHeaderInfo("png", (int)rawWidth, (int)rawHeight);
         }
 
         // JPEG SOF marker scan
