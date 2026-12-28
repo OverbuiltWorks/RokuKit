@@ -1,0 +1,200 @@
+' Core channel catalog, deep-linking, and remote navigation logic.
+' Runs cleanly both on Roku OS and inside the local RokuKit simulator/test runner.
+
+function getCatalogItems() as object
+    return [
+        {
+            id: "demo-001",
+            title: "Overbuilt Demo Reel",
+            category: "Featured",
+            mediaType: "movie",
+            durationSec: 185,
+            summary: "1080p SceneGraph layout showcase with focus transitions and instant playback."
+        },
+        {
+            id: "demo-002",
+            title: "SceneGraph Grid Tour",
+            category: "Developer",
+            mediaType: "shortFormVideo",
+            durationSec: 240,
+            summary: "Focus rings, safe-area margins, and remote key routing for Roku channels."
+        },
+        {
+            id: "demo-003",
+            title: "Certification Readiness",
+            category: "Quality",
+            mediaType: "episode",
+            durationSec: 312,
+            summary: "Manifest sizing, deep-link validation, texture caps, and zip budget checks."
+        },
+        {
+            id: "demo-004",
+            title: "LAN Sideload Workflow",
+            category: "Hardware",
+            mediaType: "live",
+            durationSec: 420,
+            summary: "Deploy zip packages, capture screenshots, and tail port 8085 debug logs."
+        }
+    ]
+end function
+
+function formatDuration(totalSeconds as integer) as string
+    if totalSeconds < 0
+        return "0:00"
+    end if
+    mins = Int(totalSeconds / 60)
+    secs = totalSeconds mod 60
+    secStr = secs.ToStr()
+    if secs < 10
+        secStr = "0" + secStr
+    end if
+    return mins.ToStr() + ":" + secStr
+end function
+
+function isSupportedMediaType(mediaType as string) as boolean
+    mt = LCase(mediaType)
+    return mt = "movie" or mt = "episode" or mt = "season" or mt = "series" or mt = "shortformvideo" or mt = "live" or mt = "special"
+end function
+
+function resolveDeepLink(args as dynamic) as object
+    result = {
+        handled: false,
+        contentId: "",
+        mediaType: "",
+        item: invalid
+    }
+
+    if type(args) <> "roAssociativeArray"
+        return result
+    end if
+
+    contentId = ""
+    mediaType = ""
+    if args.DoesExist("contentId") and args.contentId <> invalid
+        contentId = args.contentId.ToStr()
+    end if
+    if args.DoesExist("mediaType") and args.mediaType <> invalid
+        mediaType = args.mediaType.ToStr()
+    end if
+
+    if contentId = "" or mediaType = ""
+        return result
+    end if
+    if not isSupportedMediaType(mediaType)
+        return result
+    end if
+
+    items = getCatalogItems()
+    for each entry in items
+        if entry.id = contentId
+            result.handled = true
+            result.contentId = contentId
+            result.mediaType = mediaType
+            result.item = entry
+            return result
+        end if
+    end for
+
+    return result
+end function
+
+function createNavigationState() as object
+    items = getCatalogItems()
+    return {
+        items: items,
+        selectedIndex: 0,
+        activeView: "home",
+        isPlaying: false,
+        showOptions: false,
+        showInfo: false,
+        statusBanner: "Ready - Home",
+        lastKey: "init"
+    }
+end function
+
+function handleRemoteKey(state as object, key as string) as object
+    if state = invalid
+        state = createNavigationState()
+    end if
+
+    k = LCase(key)
+    itemCount = state.items.Count()
+    state.lastKey = k
+
+    if k = "down"
+        if state.activeView = "home" and itemCount > 0
+            state.selectedIndex = (state.selectedIndex + 1) mod itemCount
+            state.statusBanner = "Focused: " + state.items[state.selectedIndex].title
+        end if
+    else if k = "up"
+        if state.activeView = "home" and itemCount > 0
+            state.selectedIndex = (state.selectedIndex - 1 + itemCount) mod itemCount
+            state.statusBanner = "Focused: " + state.items[state.selectedIndex].title
+        end if
+    else if k = "right"
+        if state.activeView = "home"
+            state.activeView = "detail"
+            state.statusBanner = "Details: " + state.items[state.selectedIndex].title
+        end if
+    else if k = "left"
+        if state.activeView = "detail"
+            state.activeView = "home"
+            state.statusBanner = "Focused: " + state.items[state.selectedIndex].title
+        end if
+    else if k = "ok" or k = "select"
+        if state.activeView = "home"
+            state.activeView = "detail"
+            state.statusBanner = "Details: " + state.items[state.selectedIndex].title
+        else if state.activeView = "detail"
+            state.activeView = "player"
+            state.isPlaying = true
+            state.statusBanner = "Playing: " + state.items[state.selectedIndex].title
+        else if state.activeView = "player"
+            state.isPlaying = not state.isPlaying
+            if state.isPlaying
+                state.statusBanner = "Playing: " + state.items[state.selectedIndex].title
+            else
+                state.statusBanner = "Paused: " + state.items[state.selectedIndex].title
+            end if
+        end if
+    else if k = "play"
+        state.activeView = "player"
+        state.isPlaying = not state.isPlaying
+        if state.isPlaying
+            state.statusBanner = "Playing: " + state.items[state.selectedIndex].title
+        else
+            state.statusBanner = "Paused: " + state.items[state.selectedIndex].title
+        end if
+    else if k = "back"
+        if state.showOptions
+            state.showOptions = false
+            state.statusBanner = "Closed options"
+        else if state.showInfo
+            state.showInfo = false
+            state.statusBanner = "Closed info"
+        else if state.activeView = "player"
+            state.isPlaying = false
+            state.activeView = "detail"
+            state.statusBanner = "Details: " + state.items[state.selectedIndex].title
+        else if state.activeView = "detail"
+            state.activeView = "home"
+            state.statusBanner = "Ready - Home"
+        end if
+    else if k = "options"
+        state.showOptions = not state.showOptions
+        if state.showOptions
+            state.statusBanner = "Options menu open"
+        else
+            state.statusBanner = "Options menu closed"
+        end if
+    else if k = "info"
+        state.showInfo = not state.showInfo
+        if state.showInfo
+            state.statusBanner = "Info overlay open"
+        else
+            state.statusBanner = "Info overlay closed"
+        end if
+    end if
+
+    return state
+end function

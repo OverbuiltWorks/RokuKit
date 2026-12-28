@@ -1,0 +1,62 @@
+' MainScene controller for RokuKit Demo Channel.
+
+sub init()
+    m.navState = createNavigationState()
+    m.statusLabel = m.top.FindNode("statusLabel")
+    m.selectedCategory = m.top.FindNode("selectedCategory")
+    m.selectedTitle = m.top.FindNode("selectedTitle")
+    m.selectedSummary = m.top.FindNode("selectedSummary")
+    m.selectedMeta = m.top.FindNode("selectedMeta")
+    refreshUi()
+    m.top.SetFocus(true)
+end sub
+
+sub onDeepLinkChanged()
+    contentId = m.top.deepLinkContentId
+    mediaType = m.top.deepLinkMediaType
+    resolved = resolveDeepLink({ contentId: contentId, mediaType: mediaType })
+    if resolved.handled and resolved.item <> invalid
+        idx = 0
+        for each entry in m.navState.items
+            if entry.id = resolved.item.id
+                m.navState.selectedIndex = idx
+                m.navState.activeView = "player"
+                m.navState.isPlaying = true
+                m.navState.statusBanner = "Deep Link: " + entry.title
+                exit for
+            end if
+            idx = idx + 1
+        end for
+        refreshUi()
+    end if
+end sub
+
+function onKeyEvent(key as string, press as boolean) as boolean
+    if not press
+        return false
+    end if
+    m.navState = handleRemoteKey(m.navState, key)
+    refreshUi()
+    return true
+end function
+
+sub refreshUi()
+    item = m.navState.items[m.navState.selectedIndex]
+    if m.statusLabel <> invalid
+        m.statusLabel.text = m.navState.statusBanner
+    end if
+    if item <> invalid
+        if m.selectedCategory <> invalid
+            m.selectedCategory.text = UCase(item.category)
+        end if
+        if m.selectedTitle <> invalid
+            m.selectedTitle.text = item.title
+        end if
+        if m.selectedSummary <> invalid
+            m.selectedSummary.text = item.summary
+        end if
+        if m.selectedMeta <> invalid
+            m.selectedMeta.text = "Duration: " + formatDuration(item.durationSec) + "  |  Type: " + item.mediaType
+        end if
+    end if
+end sub

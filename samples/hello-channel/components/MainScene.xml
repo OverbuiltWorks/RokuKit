@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<component name="MainScene" extends="Scene">
+    <interface>
+        <field id="deepLinkContentId" type="string" onChange="onDeepLinkChanged" />
+        <field id="deepLinkMediaType" type="string" />
+    </interface>
+
+    <script type="text/brightscript" uri="pkg:/source/ChannelLogic.bs" />
+    <script type="text/brightscript" uri="MainScene.bs" />
+
+    <children>
+        <Rectangle
+            id="backgroundRect"
+            width="1920"
+            height="1080"
+            color="0x0E0E0DFF" />
+
+        <Rectangle
+            id="topBar"
+            width="1920"
+            height="112"
+            color="0x161614FF" />
+
+        <Rectangle
+            id="accentRule"
+            translation="[0, 110]"
+            width="1920"
+            height="3"
+            color="0xE86F3AFF" />
+
+        <Label
+            id="channelTitle"
+            translation="[96, 30]"
+            width="900"
+            height="54"
+            text="RokuKit Demo Channel"
+            color="0xF5F4F0FF" />
+
+        <Label
+            id="statusLabel"
+            translation="[1180, 38]"
+            width="644"
+            height="40"
+            horizAlign="right"
+            text="Ready - Home"
+            color="0xE86F3AFF" />
+
+        <Rectangle
+            id="sidebarPanel"
+            translation="[96, 168]"
+            width="580"
+            height="740"
+            color="0x161614FF" />
+
+        <Label
+            id="catalogHeading"
+            translation="[128, 198]"
+            width="516"
+            height="42"
+            text="CHANNELS &amp; DEMOS"
+            color="0x9E9B93FF" />
+
+        <Rectangle
+            id="detailCard"
+            translation="[724, 168]"
+            width="1100"
+            height="740"
+            color="0x181816FF" />
+
+        <Label
+            id="selectedCategory"
+            translation="[772, 214]"
+            width="400"
+            height="36"
+            text="FEATURED"
+            color="0xE86F3AFF" />
+
+        <Label
+            id="selectedTitle"
+            translation="[772, 268]"
+            width="1000"
+            height="64"
+            text="Overbuilt Demo Reel"
+            color="0xF5F4F0FF" />
+
+        <Label
+            id="selectedSummary"
+            translation="[772, 354]"
+            width="980"
+            height="160"
+            wrap="true"
+            text="1080p SceneGraph layout showcase with focus transitions and instant playback."
+            color="0xC9C6BEFF" />
+
+        <Label
+            id="selectedMeta"
+            translation="[772, 540]"
+            width="600"
+            height="40"
+            text="Duration: 3:05  |  Type: movie"
+            color="0x9E9B93FF" />
+
+        <Label
+            id="hintLabel"
+            translation="[96, 956]"
+            width="1728"
+            height="44"
+            text="D-Pad: Browse  |  OK: Open / Play  |  Back: Return  |  *: Options  |  Info: Details"
+            color="0x8B8880FF" />
+    </children>
+</component>
