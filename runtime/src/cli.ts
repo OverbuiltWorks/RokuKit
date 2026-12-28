@@ -24,21 +24,26 @@ interface ParsedFlags {
 
 function parseArgs(argv: string[]): ParsedFlags {
   const positionals: string[] = [];
-  const flags: Record<string, string | boolean> = {};
+  const flags: Record<string, string | boolean> = Object.create(null) as Record<string, string | boolean>;
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token.startsWith("--")) {
       const eq = token.indexOf("=");
       if (eq !== -1) {
-        flags[token.slice(2, eq)] = token.slice(eq + 1);
+        const key = token.slice(2, eq);
+        if (key && key !== "__proto__" && key !== "constructor" && key !== "prototype") {
+          flags[key] = token.slice(eq + 1);
+        }
       } else {
         const key = token.slice(2);
         const next = argv[i + 1];
-        if (next && !next.startsWith("--")) {
-          flags[key] = next;
-          i++;
-        } else {
-          flags[key] = true;
+        if (key && key !== "__proto__" && key !== "constructor" && key !== "prototype") {
+          if (next && !next.startsWith("--")) {
+            flags[key] = next;
+            i++;
+          } else {
+            flags[key] = true;
+          }
         }
       }
     } else {

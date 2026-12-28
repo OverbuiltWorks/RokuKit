@@ -8,6 +8,7 @@ import {
   readDeviceTelnetLogs,
   sendDeviceKeypress,
 } from "./device";
+import { isPathInside, lstatOrNull, redactSecrets } from "./security";
 import { runChannelSimulation } from "./simulator";
 import { runUnitTests } from "./tester";
 import { SimScriptStep } from "./types";
@@ -166,27 +167,53 @@ export function getMcpAllowedRoots(): string[] {
     });
 }
 
-function realpathOfNearestExisting(target: string): string {
+const MAX_SYMLINK_HOPS = 40;
+
+/**
+ * Resolves a path to its canonical real location, following BOTH existing AND dangling symlinks/junctions
+ * (unlike fs.existsSync, lstatSync detects dangling links so a dangling junction inside ROKUKIT_MCP_ROOTS
+ * pointing outside cannot bypass workspace containment).
+ */
+function realpathOfNearestExisting(target: string, depth = 0): string {
+  if (depth > MAX_SYMLINK_HOPS) {
+    throw new Error("Too many symbolic link levels while resolving path");
+  }
   let cursor = path.resolve(target);
   const tail: string[] = [];
-  while (!fs.existsSync(cursor)) {
+
+  while (true) {
+    const stat = lstatOrNull(cursor);
+    if (stat) {
+      if (stat.isSymbolicLink()) {
+        // Resolve even dangling symlinks / NTFS junctions via readlinkSync
+        let linkTarget: string;
+        try {
+          linkTarget = fs.realpathSync(cursor);
+        } catch {
+          const rawLink = fs.readlinkSync(cursor);
+          linkTarget = path.resolve(path.dirname(cursor), rawLink);
+        }
+        return realpathOfNearestExisting(path.join(linkTarget, ...tail), depth + 1);
+      }
+      break;
+    }
     const parent = path.dirname(cursor);
     if (parent === cursor) break;
     tail.unshift(path.basename(cursor));
     cursor = parent;
   }
+
   let real = cursor;
   try {
     real = fs.realpathSync(cursor);
   } catch {
-    // keep lexical path
+    // keep lexical path when target does not exist yet
   }
   return path.join(real, ...tail);
 }
 
 function isWithin(root: string, candidate: string): boolean {
-  const rel = path.relative(root, candidate);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return isPathInside(root, candidate);
 }
 
 /** Validates an MCP path argument against the allowed roots. Throws with a clear message when outside. */
@@ -339,8 +366,12 @@ async function handleRequest(raw: unknown): Promise<void> {
       }
     } catch (err) {
       if (hasId) {
+        const secrets = [
+          typeof toolArgs.password === "string" ? toolArgs.password : undefined,
+          process.env.ROKUKIT_DEV_PASSWORD,
+        ];
         sendResult(id, {
-          content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
+          content: [{ type: "text", text: redactSecrets(err instanceof Error ? err.message : String(err), secrets) }],
           isError: true,
         });
       }
@@ -398,7 +429,7 @@ export async function startMcpServer(): Promise<void> {
         if (pendingBytes + rest.length > MAX_LINE_BYTES) {
           // Oversized frame: report once, drop everything up to the next newline (the tail of an oversized
           // frame is NEVER parsed as a fresh request, which would allow request smuggling).
-          sendError(null, -32600, "Input frame exceeded 2 MB limit");
+          pending = pending.then(() => sendError(null, -32600, "Input frame exceeded 2 MB limit"));
           chunks = [];
           pendingBytes = 0;
           discarding = true;
@@ -415,7 +446,7 @@ export async function startMcpServer(): Promise<void> {
         continue;
       }
       if (pendingBytes + piece.length > MAX_LINE_BYTES) {
-        sendError(null, -32600, "Input frame exceeded 2 MB limit");
+        pending = pending.then(() => sendError(null, -32600, "Input frame exceeded 2 MB limit"));
         chunks = [];
         pendingBytes = 0;
         continue;

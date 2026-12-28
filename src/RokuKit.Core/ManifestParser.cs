@@ -153,45 +153,53 @@ public static class ManifestParser
             return new ImageHeaderInfo("png", (int)rawWidth, (int)rawHeight);
         }
 
-        // JPEG SOF marker scan
+        // JPEG SOF marker scan (bounded segment count; stops on EOI/SOS so scan entropy data is never misparsed)
         if (bytes[0] == 0xFF && bytes[1] == 0xD8)
         {
+            const int maxJpegSegments = 4096;
             var offset = 2;
-            while (offset + 9 < bytes.Length)
+            for (var seg = 0; seg < maxJpegSegments && offset + 4 <= bytes.Length; seg++)
             {
                 if (bytes[offset] != 0xFF)
+                {
+                    return null;
+                }
+                var marker = bytes[offset + 1];
+                if (marker == 0xFF)
                 {
                     offset++;
                     continue;
                 }
-                var marker = bytes[offset + 1];
-                while (marker == 0xFF && offset + 2 < bytes.Length)
-                {
-                    offset++;
-                    marker = bytes[offset + 1];
-                }
-                if (marker == 0xD8 || marker == 0xD9 || (marker >= 0xD0 && marker <= 0xD7))
+                if (marker == 0x01 || marker == 0xD8 || (marker >= 0xD0 && marker <= 0xD7))
                 {
                     offset += 2;
                     continue;
                 }
-                if (offset + 4 >= bytes.Length)
+                if (marker == 0xD9 || marker == 0xDA)
                 {
-                    break;
+                    return null; // EOI / Start-of-Scan reached before any SOF
                 }
                 var segLen = BinaryPrimitives.ReadUInt16BigEndian(bytes.Slice(offset + 2, 2));
                 if (segLen < 2)
                 {
-                    break;
+                    return null;
                 }
                 var isSof = (marker >= 0xC0 && marker <= 0xC3)
                     || (marker >= 0xC5 && marker <= 0xC7)
                     || (marker >= 0xC9 && marker <= 0xCB)
                     || (marker >= 0xCD && marker <= 0xCF);
-                if (isSof && offset + 9 < bytes.Length)
+                if (isSof)
                 {
+                    if (segLen < 7 || offset + 9 > bytes.Length)
+                    {
+                        return null;
+                    }
                     var height = BinaryPrimitives.ReadUInt16BigEndian(bytes.Slice(offset + 5, 2));
                     var width = BinaryPrimitives.ReadUInt16BigEndian(bytes.Slice(offset + 7, 2));
+                    if (width == 0 || height == 0)
+                    {
+                        return null;
+                    }
                     return new ImageHeaderInfo("jpeg", width, height);
                 }
                 offset += 2 + segLen;

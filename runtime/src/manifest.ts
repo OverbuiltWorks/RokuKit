@@ -1,6 +1,8 @@
 import * as fs from "fs";
 import * as path from "path";
 
+import { isPathInside, lstatOrNull } from "./security";
+
 export interface ManifestData {
   rawPath: string;
   entries: Record<string, string>;
@@ -21,11 +23,8 @@ const MAX_JPEG_SEGMENTS = 4096;
 
 export function parseManifestFile(projectDir: string): ManifestData | null {
   const manifestPath = path.join(path.resolve(projectDir), "manifest");
-  if (!fs.existsSync(manifestPath)) {
-    return null;
-  }
-  const stat = fs.statSync(manifestPath);
-  if (!stat.isFile()) {
+  const stat = lstatOrNull(manifestPath);
+  if (!stat || !stat.isFile()) {
     return null;
   }
   const fd = fs.openSync(manifestPath, "r");
@@ -77,8 +76,7 @@ export function resolvePkgUri(projectDir: string, pkgUri: string): string | null
   }
   const full = path.resolve(projectDir, cleaned);
   const root = path.resolve(projectDir);
-  const rel = path.relative(root, full);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+  if (full === root || !isPathInside(root, full)) {
     return null;
   }
   return full;
@@ -98,11 +96,8 @@ function readAt(fd: number, position: number, length: number): Buffer {
 export function readImageDimensions(filePath: string): ImageDimensions | null {
   let fd: number | undefined;
   try {
-    if (!fs.existsSync(filePath)) {
-      return null;
-    }
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size < 24) {
+    const stat = lstatOrNull(filePath);
+    if (!stat || !stat.isFile() || stat.size < 24) {
       return null;
     }
     fd = fs.openSync(filePath, "r");
@@ -166,6 +161,7 @@ export function readImageDimensions(filePath: string): ImageDimensions | null {
           (marker >= 0xc9 && marker <= 0xcb) ||
           (marker >= 0xcd && marker <= 0xcf);
         if (isSof) {
+          if (segLen < 7) return null;
           const sof = readAt(fd, offset + 4, 5);
           if (sof.length < 5) return null;
           const height = sof.readUInt16BE(1);

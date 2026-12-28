@@ -4,7 +4,14 @@ import * as path from "path";
 import { DiagnosticSeverity, LogLevel, ProgramBuilder } from "brighterscript";
 import { zipSync } from "fflate";
 import { parseManifestFile, readImageDimensions, resolvePkgUri } from "./manifest";
-import { findSymlinksAndEscapes, normalizePosixPath, readTextFileCapped, scanPrivacyLeaks } from "./security";
+import {
+  findSymlinksAndEscapes,
+  lstatOrNull,
+  normalizePosixPath,
+  readTextFileCapped,
+  safeBrighterScriptOverrides,
+  scanPrivacyLeaks,
+} from "./security";
 import { CertCheckRuleResult, CheckResult, DiagnosticItem, Severity } from "./types";
 
 const REQUIRED_MANIFEST_KEYS = [
@@ -260,7 +267,8 @@ export async function checkChannel(projectDirInput: string): Promise<CheckResult
         continue;
       }
       const assetPath = resolvePkgUri(projectDir, uri);
-      if (!assetPath || !fs.existsSync(assetPath) || !fs.statSync(assetPath).isFile()) {
+      const assetStat = assetPath ? lstatOrNull(assetPath) : null;
+      if (!assetPath || !assetStat || !assetStat.isFile()) {
         checks.push({
           id: spec.id,
           name: spec.name,
@@ -482,12 +490,32 @@ export async function checkChannel(projectDirInput: string): Promise<CheckResult
   if (symlinkViolations.length === 0) {
     const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), "rokukit-check-"));
     const builder = new ProgramBuilder();
+    builder.allowConsoleClearing = false;
     try {
       const bslintPluginPath = require.resolve("@rokucommunity/bslint");
+      // Build a read-only bslint config in stagingDir: honors project bslint.json rules if present,
+      // forces fix=false (rokukit check never mutates source files), and never leaks caller cwd bslint.json.
+      const sanitizedLintConfig = path.join(stagingDir, "__rokukit_bslint.json");
+      let lintObj: Record<string, unknown> = {};
+      const projBslint = path.join(projectDir, "bslint.json");
+      const projBslintStat = lstatOrNull(projBslint);
+      if (projBslintStat?.isFile()) {
+        try {
+          const parsed = JSON.parse(readTextFileCapped(projBslint, 256 * 1024)) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            lintObj = { ...(parsed as Record<string, unknown>) };
+          }
+        } catch {
+          // fall back to default rules if project bslint.json has comments/invalid JSON
+        }
+      }
+      lintObj.fix = false;
+      fs.writeFileSync(sanitizedLintConfig, JSON.stringify(lintObj), "utf8");
+
       await builder.run({
+        ...safeBrighterScriptOverrides(stagingDir, [bslintPluginPath]),
         cwd: projectDir,
         rootDir: projectDir,
-        stagingDir,
         files: [
           "manifest",
           "source/**/*",
@@ -498,12 +526,11 @@ export async function checkChannel(projectDirInput: string): Promise<CheckResult
           "!**/*.test.bs",
           "!**/*.test.brs",
         ],
-        plugins: [bslintPluginPath],
-        createPackage: false,
+        validate: true,
         copyToStaging: false,
-        showDiagnosticsInConsole: false,
         logLevel: LogLevel.off,
-      });
+        lintConfig: sanitizedLintConfig,
+      } as Record<string, unknown>);
 
       const rawDiags = builder.getDiagnostics() as unknown as RawBsDiagnostic[];
       let bsErrors = 0;

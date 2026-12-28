@@ -1,6 +1,7 @@
 export * from "./types";
 export * from "./security";
 export * from "./manifest";
+export * from "./brsSandbox";
 export * from "./renderer";
 export * from "./builder";
 export * from "./checker";

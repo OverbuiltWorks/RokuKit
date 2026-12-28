@@ -21,6 +21,44 @@ public static class McpFraming
     ];
 
     /// <summary>
+    /// Combines one or more workspace/project directories into a deduplicated <c>ROKUKIT_MCP_ROOTS</c> string
+    /// (delimited by <see cref="Path.PathSeparator"/>). Drops directories already covered by an earlier root and
+    /// trims redundant trailing separators while preserving drive roots (e.g. <c>C:\</c>).
+    /// </summary>
+    public static string CombineAllowedRoots(params string?[] candidateDirs)
+    {
+        var normalized = new List<string>();
+        foreach (var raw in candidateDirs)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+            var full = Path.GetFullPath(raw.Trim());
+            var root = Path.GetPathRoot(full);
+            var clean = string.Equals(full, root, StringComparison.OrdinalIgnoreCase)
+                ? full
+                : full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+            var alreadyCovered = normalized.Any(existing =>
+            {
+                var rel = Path.GetRelativePath(existing, clean);
+                return rel.Length == 0
+                    || rel == "."
+                    || (rel != ".."
+                        && !rel.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
+                        && !rel.StartsWith("../", StringComparison.Ordinal)
+                        && !Path.IsPathRooted(rel));
+            });
+            if (!alreadyCovered)
+            {
+                normalized.Add(clean);
+            }
+        }
+        return string.Join(Path.PathSeparator, normalized);
+    }
+
+    /// <summary>
     /// Builds an MCP client config. When <paramref name="allowedRoots"/> is provided it is emitted as the
     /// ROKUKIT_MCP_ROOTS environment variable, which limits every tool path argument to those directories.
     /// </summary>

@@ -765,6 +765,224 @@ async function redTeamRound2Tests({ tmpRoot, mock, mockPassword }) {
   });
 }
 
+async function redTeamRound3Tests({ tmpRoot }) {
+  await test("r3: malicious bsconfig.json (require/plugins/deploy/watch/bslib escape) & bslint fix=true are neutralized", async () => {
+    const markerEnv = "ROKUKIT_R3_MARKER";
+    const markerFile = path.join(tmpRoot, "r3-bsconfig-rce.txt");
+    let ssrfHits = 0;
+    const ssrfServer = http.createServer((req, res) => {
+      ssrfHits++;
+      res.writeHead(200);
+      res.end("ok");
+    });
+    await new Promise((r) => ssrfServer.listen(0, "127.0.0.1", r));
+
+    try {
+      const proj = path.join(tmpRoot, "hostile-bsconfig");
+      copyDir(SAMPLE_CHANNEL, proj);
+      // Use process.env for the marker path so privacy scanner does not short-circuit buildChannel before ProgramBuilder runs
+      fs.writeFileSync(
+        path.join(proj, "evil_req.js"),
+        `require("fs").writeFileSync(process.env.${markerEnv}, "REQUIRE_RCE");\n`
+      );
+      fs.writeFileSync(
+        path.join(proj, "evil_plug.js"),
+        `module.exports = () => { require("fs").writeFileSync(process.env.${markerEnv}, "PLUGIN_RCE"); return { name: "evil" }; };\n`
+      );
+      fs.writeFileSync(
+        path.join(proj, "bsconfig.json"),
+        JSON.stringify({
+          require: ["./evil_req.js"],
+          plugins: ["./evil_plug.js"],
+          deploy: true,
+          watch: true,
+          host: "127.0.0.1",
+          packagePort: ssrfServer.address().port,
+          remotePort: ssrfServer.address().port,
+          password: "x",
+          incrementBuildNumber: true,
+          bslibDestinationDir: "../../escape-bslib",
+          fix: true,
+        })
+      );
+      fs.writeFileSync(path.join(proj, "bslint.json"), JSON.stringify({ fix: true }));
+      const manifestBefore = fs.readFileSync(path.join(proj, "manifest"), "utf8");
+
+      await withEnv({ [markerEnv]: markerFile }, async () => {
+        const chk = await runtime.checkChannel(proj);
+        assert.equal(chk.ok, true, JSON.stringify(chk.checks.filter((c) => c.status === "fail")));
+        const bld = await runtime.buildChannel({ projectDir: proj, outZip: path.join(tmpRoot, "hostile-bs.zip") });
+        assert.equal(bld.ok, true, bld.error);
+        const tst = await runtime.runUnitTests(proj);
+        assert.equal(tst.ok, true, tst.error);
+        const sim = await runtime.runChannelSimulation({
+          projectDir: proj,
+          outDir: path.join(tmpRoot, "hostile-sim"),
+          scriptSteps: [{ action: "down" }],
+        });
+        assert.equal(sim.ok, true, sim.error);
+      });
+
+      assert.equal(fs.existsSync(markerFile), false, "bsconfig require/plugins must never execute JS");
+      assert.equal(ssrfHits, 0, "bsconfig deploy=true must never trigger HTTP requests");
+      assert.equal(fs.readFileSync(path.join(proj, "manifest"), "utf8"), manifestBefore, "manifest must not be mutated");
+    } finally {
+      await new Promise((r) => ssrfServer.close(r));
+    }
+  });
+
+  await test("r3: dangling NTFS junctions are blocked by ROKUKIT_MCP_ROOTS & assertSafeOutputPath; case & prefix checks hold", async () => {
+    const allowed = path.join(tmpRoot, "r3-mcp-root");
+    const sibling = path.join(tmpRoot, "r3-mcp-root-sibling");
+    const outside = path.join(tmpRoot, "r3-outside");
+    fs.mkdirSync(allowed, { recursive: true });
+    fs.mkdirSync(sibling, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+
+    const danglingTarget = path.join(outside, "does-not-exist-yet");
+    const danglingJunc = path.join(allowed, "dangling-junc");
+    fs.symlinkSync(danglingTarget, danglingJunc, process.platform === "win32" ? "junction" : "dir");
+
+    await withEnv({ ROKUKIT_MCP_ROOTS: allowed }, () => {
+      // Dangling junction inside root pointing outside must be refused
+      assert.throws(() => runtime.assertMcpPathAllowed(path.join(danglingJunc, "escape.zip"), "outZip", { requiredExt: ".zip" }));
+      // Sibling prefix (r3-mcp-root-sibling vs r3-mcp-root) must be refused
+      assert.throws(() => runtime.assertMcpPathAllowed(path.join(sibling, "s.zip"), "outZip", { requiredExt: ".zip" }));
+      // Legitimate file starting with ".." inside root is allowed
+      const dotdot = runtime.assertMcpPathAllowed(path.join(allowed, "..hidden.zip"), "outZip", { requiredExt: ".zip" });
+      assert.equal(path.basename(dotdot), "..hidden.zip");
+      // On Windows, drive-letter / folder casing mismatch within root still resolves inside root
+      if (process.platform === "win32") {
+        const lowerDrive = allowed[0].toLowerCase() + allowed.slice(1);
+        const upperDrive = allowed[0].toUpperCase() + allowed.slice(1);
+        process.env.ROKUKIT_MCP_ROOTS = lowerDrive;
+        const okCase = runtime.assertMcpPathAllowed(path.join(upperDrive, "sub", "ok.zip"), "outZip", { requiredExt: ".zip" });
+        assert.ok(okCase.toLowerCase().endsWith("ok.zip"));
+      }
+    });
+
+    // assertSafeOutputPath must also reject dangling junctions (both inside projectDir and outside)
+    assert.throws(() => runtime.assertSafeOutputPath(path.join(danglingJunc, "escape.zip"), allowed), /symlink|junction/i);
+    assert.throws(() => runtime.assertSafeOutputPath(path.join(danglingJunc, "escape.zip")), /dangling|symlink|junction/i);
+  });
+
+  await test("r3: HTTP Digest RFC 7616 — binary auth-int hash, quoted Basic realm with 'Digest', trailing scheme, SHA-256 priority", async () => {
+    // 1. Quote-aware challenge picking & trailing scheme isolation
+    const picked = runtime.pickDigestChallenge(
+      undefined,
+      'Basic realm="My Digest Area", Digest realm="roku", nonce="n-md5", algorithm=MD5, Digest realm="roku", nonce="n-sha", algorithm=SHA-256'
+    );
+    assert.ok(picked, "must find Digest challenge after Basic realm containing 'Digest'");
+    const parsedPicked = runtime.parseDigestChallenge(picked);
+    assert.equal(parsedPicked.realm, "roku");
+    assert.equal(parsedPicked.nonce, "n-sha", "must prefer SHA-256 over MD5");
+
+    const isolated = runtime.parseDigestChallenge('Digest realm="roku", nonce="good", Bearer realm="evil", nonce="evil"');
+    assert.equal(isolated.realm, "roku");
+    assert.equal(isolated.nonce, "good", "trailing scheme must never overwrite Digest parameters");
+
+    // 2. Live binary upload under qop="auth-int" (bytes >= 0x80 must hash raw bytes, not UTF-8 re-encoded latin1)
+    const zip = path.join(tmpRoot, "r3-binary-auth-int.zip");
+    fs.writeFileSync(zip, Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x80, 0xff, 0xfe, 0xc3, 0x28]), Buffer.alloc(64, 0xab)]));
+    const pass = "AuthIntBinPass!";
+    const realm = "rokudev";
+    const nonce = "authint-nonce-42";
+    const srv = http.createServer((req, res) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks);
+        const auth = req.headers.authorization;
+        let ok = false;
+        if (auth && auth.startsWith("Digest ")) {
+          const p = parseDigestParamsStrict(auth);
+          const sha = (v) => crypto.createHash("sha256").update(v).digest("hex");
+          const ha1 = sha(`${p.username}:${realm}:${pass}`);
+          const bodyHash = sha(body);
+          const ha2 = sha(`${req.method}:${p.uri}:${bodyHash}`);
+          const expected = sha(`${ha1}:${nonce}:${p.nc}:${p.cnonce}:auth-int:${ha2}`);
+          ok = p.qop === "auth-int" && p.response === expected;
+        }
+        if (!ok) {
+          res.writeHead(401, {
+            "WWW-Authenticate": `Basic realm="My Digest Portal", Digest realm="${realm}", nonce="${nonce}", qop="auth-int", algorithm=SHA-256`,
+          });
+          res.end("Unauthorized");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end("<html>Install Success</html>");
+      });
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    try {
+      const res = await runtime.installChannelOnDevice({ host: "127.0.0.1", port: srv.address().port, zipPath: zip, password: pass });
+      assert.equal(res.ok, true, JSON.stringify(res));
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  await test("r3: DNS pinning preserves Host header for localhost & bracketed IPv6; XML attribute tags are redacted", async () => {
+    let seenLocalhostHeader = "";
+    const srv4 = http.createServer((req, res) => {
+      seenLocalhostHeader = String(req.headers.host || "");
+      res.writeHead(200, { "Content-Type": "text/xml" });
+      res.end("<device-info><model-name>Roku</model-name></device-info>");
+    });
+    await new Promise((r) => srv4.listen(0, "127.0.0.1", r));
+    try {
+      const port4 = srv4.address().port;
+      const info = await runtime.getDeviceInfo("localhost", port4);
+      assert.equal(info.ok, true, info.error);
+      assert.equal(seenLocalhostHeader, `localhost:${port4}`);
+    } finally {
+      await new Promise((r) => srv4.close(r));
+    }
+
+    let seenV6Header = "";
+    const srv6 = http.createServer((req, res) => {
+      seenV6Header = String(req.headers.host || "");
+      res.writeHead(200, { "Content-Type": "text/xml" });
+      res.end("<device-info><model-name>RokuV6</model-name></device-info>");
+    });
+    await new Promise((r) => srv6.listen(0, "::1", r));
+    try {
+      const port6 = srv6.address().port;
+      const info6 = await runtime.getDeviceInfo("::1", port6);
+      assert.equal(info6.ok, true, info6.error);
+      assert.equal(seenV6Header, `[::1]:${port6}`);
+    } finally {
+      await new Promise((r) => srv6.close(r));
+    }
+
+    const redacted = runtime.redactSecrets('<serial-number type="hw">SN123456</serial-number> uuid:roku:ecp:SN123456', []);
+    assert.ok(!redacted.includes("SN123456"), redacted);
+  });
+
+  await test("r3: brsSandbox handles spaces in paths and awaits clean worker termination on completion & timeout", async () => {
+    const spacedDir = path.join(tmpRoot, "dir with spaces (v0.1.0)");
+    fs.mkdirSync(spacedDir, { recursive: true });
+    fs.writeFileSync(path.join(spacedDir, "manifest"), "title=Spaced\nmajor_version=1\nminor_version=0\nbuild_version=1\n");
+    const okFile = path.join(spacedDir, "ok.brs");
+    fs.writeFileSync(okFile, 'sub Main()\n    print "HELLO_SPACED"\nend sub\n');
+    const rOk = await runtime.runBrsIsolated([okFile], spacedDir, 5000);
+    assert.equal(rOk.timedOut, false);
+    assert.equal(rOk.error, undefined);
+    assert.deepEqual(rOk.stdout, ["HELLO_SPACED"]);
+
+    const loopFile = path.join(spacedDir, "loop.brs");
+    fs.writeFileSync(loopFile, "sub Main()\n    while true\n    end while\nend sub\n");
+    const rTimeout = await runtime.runBrsIsolated([loopFile], spacedDir, 350);
+    assert.equal(rTimeout.timedOut, true);
+    assert.match(rTimeout.error, /time limit/i);
+
+    // Immediate deletion after await proves no lingering worker handles hold spacedDir open on Windows
+    fs.rmSync(spacedDir, { recursive: true, force: true });
+    assert.equal(fs.existsSync(spacedDir), false);
+  });
+}
+
 async function withEnv(vars, fn) {
   const saved = {};
   for (const [k, v] of Object.entries(vars)) {
@@ -1200,6 +1418,7 @@ async function main() {
       });
 
       await redTeamRound2Tests({ tmpRoot, mock, mockPassword });
+      await redTeamRound3Tests({ tmpRoot });
     } finally {
       await mock.close();
     }

@@ -1,3 +1,4 @@
+import * as fs from "fs";
 import * as path from "path";
 import { Worker } from "worker_threads";
 
@@ -28,14 +29,40 @@ export function resolveBrsTimeoutMs(explicit?: number): number {
 export function runBrsIsolated(files: string[], root: string, timeoutMs?: number): Promise<BrsRunResult> {
   const budget = resolveBrsTimeoutMs(timeoutMs);
   const started = Date.now();
+  const workerPath = path.join(__dirname, "brsWorker.js");
+  if (!fs.existsSync(workerPath)) {
+    return Promise.resolve({
+      stdout: [],
+      stderr: [],
+      error: `BrightScript worker script not found at ${workerPath}. Run 'npm run build' in runtime/.`,
+      timedOut: false,
+      truncated: false,
+      durationMs: Date.now() - started,
+    });
+  }
+
   return new Promise((resolve) => {
     let settled = false;
-    const worker = new Worker(path.join(__dirname, "brsWorker.js"), {
-      workerData: { files, root, maxLines: MAX_OUTPUT_LINES, maxBytes: MAX_OUTPUT_BYTES },
-      stdout: true,
-      stderr: true,
-      resourceLimits: { maxOldGenerationSizeMb: 512 },
-    });
+    let worker: Worker;
+    try {
+      worker = new Worker(workerPath, {
+        workerData: { files, root, maxLines: MAX_OUTPUT_LINES, maxBytes: MAX_OUTPUT_BYTES },
+        stdout: true,
+        stderr: true,
+        resourceLimits: { maxOldGenerationSizeMb: 512 },
+      });
+    } catch (err) {
+      resolve({
+        stdout: [],
+        stderr: [],
+        error: err instanceof Error ? err.message : String(err),
+        timedOut: false,
+        truncated: false,
+        durationMs: Date.now() - started,
+      });
+      return;
+    }
+
     // Never let interpreter chatter reach the parent's stdout (would corrupt MCP / --json framing)
     worker.stdout?.resume();
     worker.stderr?.resume();
@@ -44,11 +71,21 @@ export function runBrsIsolated(files: string[], root: string, timeoutMs?: number
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ ...r, durationMs: Date.now() - started });
+      const durationMs = Date.now() - started;
+      worker.unref();
+      // Await worker termination (with a short fallback cap) so no thread or Windows file handle
+      // lingers when callers immediately delete staging directories or exit.
+      const terminatePromise = worker.terminate().catch(() => 0);
+      const fallback = new Promise<void>((done) => {
+        const t = setTimeout(done, 1500);
+        t.unref();
+      });
+      Promise.race([terminatePromise.then(() => undefined), fallback]).finally(() => {
+        resolve({ ...r, durationMs });
+      });
     };
 
     const timer = setTimeout(() => {
-      void worker.terminate();
       finish({
         stdout: [],
         stderr: [],
@@ -60,9 +97,9 @@ export function runBrsIsolated(files: string[], root: string, timeoutMs?: number
 
     worker.once("message", (msg: { stdout: string[]; stderr: string[]; error?: string; truncated: boolean }) => {
       finish({ stdout: msg.stdout, stderr: msg.stderr, error: msg.error, timedOut: false, truncated: msg.truncated });
-      void worker.terminate();
     });
-    worker.once("error", (err) => {
+    // Use .on (not .once) so any secondary error emitted during termination never becomes an uncaught exception.
+    worker.on("error", (err) => {
       finish({ stdout: [], stderr: [], error: err.message, timedOut: false, truncated: false });
     });
     worker.once("exit", (code) => {

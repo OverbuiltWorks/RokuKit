@@ -55,9 +55,10 @@ public partial class MainWindow : Window
         TestsList.ItemsSource = _testRows;
 
         var defaultSample = RuntimeCliBridge.ResolveDefaultSampleChannel();
-        _workspaceRoot = defaultSample is not null
-            ? Path.GetFullPath(Path.Combine(defaultSample, "..", ".."))
-            : AppContext.BaseDirectory;
+        _workspaceRoot = TrimTrailingSeparator(
+            defaultSample is not null
+                ? Path.GetFullPath(Path.Combine(defaultSample, "..", ".."))
+                : AppContext.BaseDirectory);
 
         if (!string.IsNullOrWhiteSpace(defaultSample))
         {
@@ -65,9 +66,18 @@ public partial class MainWindow : Window
             UpdateSidebarManifestSummary(defaultSample);
         }
 
-        RuntimePathText.Text = File.Exists(_bridge.CliScriptPath)
-            ? $"CLI: {Path.GetFileName(_bridge.CliScriptPath)}"
-            : "CLI missing — run npm run build in runtime/";
+        if (!RuntimeCliBridge.IsNodeAvailable(_bridge.NodeExecutable))
+        {
+            RuntimePathText.Text = "Node.js missing — install Node.js 20+ and add 'node' to PATH";
+        }
+        else if (!File.Exists(_bridge.CliScriptPath))
+        {
+            RuntimePathText.Text = "CLI missing — run npm run build in runtime/";
+        }
+        else
+        {
+            RuntimePathText.Text = $"CLI: {Path.GetFileName(_bridge.CliScriptPath)}";
+        }
 
         PopulateMcpPanel();
         UpdateResolutionButtonStyles();
@@ -162,11 +172,37 @@ public partial class MainWindow : Window
         TestsPanel.Visibility = NavTests.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         DevicePanel.Visibility = NavDevice.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         McpPanel.Visibility = NavMcp.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        if (NavMcp.IsChecked == true)
+        {
+            RefreshMcpConfigText();
+        }
+    }
+
+    private static string TrimTrailingSeparator(string dir)
+    {
+        var full = Path.GetFullPath(dir);
+        var root = Path.GetPathRoot(full);
+        return string.Equals(full, root, StringComparison.OrdinalIgnoreCase)
+            ? full
+            : full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
+
+    private string BuildMcpAllowedRoots()
+    {
+        var current = GetProjectDir();
+        return !string.IsNullOrWhiteSpace(current) && Directory.Exists(current)
+            ? McpFraming.CombineAllowedRoots(_workspaceRoot, current)
+            : McpFraming.CombineAllowedRoots(_workspaceRoot);
+    }
+
+    private void RefreshMcpConfigText()
+    {
+        McpConfigBox.Text = McpFraming.BuildClientConfigJson(_bridge.CliScriptPath, "node", BuildMcpAllowedRoots());
     }
 
     private void PopulateMcpPanel()
     {
-        McpConfigBox.Text = McpFraming.BuildClientConfigJson(_bridge.CliScriptPath, "node", _workspaceRoot);
+        RefreshMcpConfigText();
         var toolSpecs = new (string Name, string Desc)[]
         {
             ("build_channel", "Compiles BrighterScript/SceneGraph sources and packages a clean Roku .zip."),
@@ -292,6 +328,7 @@ public partial class MainWindow : Window
             _lastBuiltZip = null;
             _lastBuiltProjectDir = null;
             UpdateSidebarManifestSummary(dialog.FolderName);
+            RefreshMcpConfigText();
             StatusText.Text = $"Selected channel: {Path.GetFileName(dialog.FolderName)}";
         }
     }
@@ -914,6 +951,7 @@ public partial class MainWindow : Window
 
     private void CopyMcpConfigBtn_Click(object sender, RoutedEventArgs e)
     {
+        RefreshMcpConfigText();
         var label = (sender as Button)?.Content?.ToString() ?? "MCP config";
         try
         {

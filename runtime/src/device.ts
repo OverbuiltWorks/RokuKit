@@ -102,6 +102,7 @@ interface HttpResponseData {
 
 interface HttpRequestOptions {
   host: string;
+  pinnedIp?: string;
   port: number;
   method: string;
   requestPath: string;
@@ -111,10 +112,16 @@ interface HttpRequestOptions {
   maxBytes?: number;
 }
 
+function formatHostHeader(host: string, port: number): string {
+  const hostPart = net.isIP(host) === 6 ? `[${host}]` : host;
+  return port === 80 ? hostPart : `${hostPart}:${port}`;
+}
+
 async function httpRequest(options: HttpRequestOptions): Promise<HttpResponseData> {
   // Resolve + validate EVERY resolved address, then connect to the pinned IP (defeats DNS rebinding:
   // a *.local name resolving to 169.254.169.254 / a public IP is refused before any socket is opened).
-  const pinnedIp = await resolveLanHost(options.host);
+  const safeHost = validateLanHost(options.host);
+  const pinnedIp = options.pinnedIp ?? (await resolveLanHost(safeHost));
   const safePort = validatePort(options.port, "HTTP port");
   const timeoutMs = options.timeoutMs ?? 8000;
   const maxBytes = options.maxBytes ?? 16 * 1024 * 1024;
@@ -126,6 +133,11 @@ async function httpRequest(options: HttpRequestOptions): Promise<HttpResponseDat
     const reqHeaders: Record<string, string | number> = {
       ...(options.headers || {}),
     };
+    const hasHostHeader = Object.keys(reqHeaders).some((k) => k.toLowerCase() === "host");
+    if (!hasHostHeader) {
+      // Preserve the validated original host (e.g. roku-tv.local, localhost, [::1]) while connecting to pinnedIp.
+      reqHeaders["Host"] = formatHostHeader(net.isIP(safeHost) !== 0 ? pinnedIp : safeHost, safePort);
+    }
     for (const [k, v] of Object.entries(reqHeaders)) {
       if (/[\r\n\0]/.test(String(v)) || /[\r\n\0:]/.test(k)) {
         reject(new Error(`Invalid header rejected: ${k}`));
@@ -198,53 +210,131 @@ async function httpRequest(options: HttpRequestOptions): Promise<HttpResponseDat
 
 type DigestAlgorithm = "MD5" | "MD5-SESS" | "SHA-256" | "SHA-256-SESS";
 
-function digestHash(algorithm: DigestAlgorithm, input: string): string {
+function digestHash(algorithm: DigestAlgorithm, input: string | Buffer): string {
   const base = algorithm.startsWith("SHA-256") ? "sha256" : "md5";
-  return crypto.createHash(base).update(input, "utf8").digest("hex");
+  return typeof input === "string"
+    ? crypto.createHash(base).update(input, "utf8").digest("hex")
+    : crypto.createHash(base).update(input).digest("hex");
+}
+
+interface ParsedAuthChallenge {
+  scheme: string;
+  raw: string;
+  params: Record<string, string>;
+}
+
+/**
+ * Quote-aware RFC 7235 / RFC 7616 WWW-Authenticate challenge parser.
+ * Splits multiple comma-separated challenges (e.g. `Basic realm="My Digest Area", Digest realm="r", nonce="n"`)
+ * without matching scheme keywords inside quoted strings or letting trailing schemes overwrite Digest params.
+ */
+function parseAuthChallenges(header: string): ParsedAuthChallenge[] {
+  const results: ParsedAuthChallenge[] = [];
+  let i = 0;
+  const len = header.length;
+
+  while (i < len) {
+    while (i < len && /[\s,]/.test(header[i])) i++;
+    if (i >= len) break;
+    const challengeStart = i;
+    const schemeStart = i;
+    while (i < len && /[A-Za-z0-9!#$%&'*+.^_`|~-]/.test(header[i])) i++;
+    const scheme = header.slice(schemeStart, i);
+    if (!scheme) {
+      i++;
+      continue;
+    }
+    while (i < len && /\s/.test(header[i])) i++;
+
+    const params: Record<string, string> = {};
+    let challengeEnd = i;
+
+    while (i < len) {
+      while (i < len && /[\s,]/.test(header[i])) i++;
+      if (i >= len) break;
+
+      const tokenStart = i;
+      while (i < len && /[A-Za-z0-9_-]/.test(header[i])) i++;
+      const key = header.slice(tokenStart, i);
+      const afterKey = i;
+      while (i < len && /\s/.test(header[i])) i++;
+
+      if (!key) {
+        // Unexpected punctuation; skip to next comma
+        while (i < len && header[i] !== ",") i++;
+        challengeEnd = i;
+        continue;
+      }
+
+      if (i >= len || header[i] !== "=") {
+        // Token not followed by '=': either a new auth scheme (e.g. `Digest realm=...`) or a token68 payload.
+        if (i < len && header[i] !== ",") {
+          // Followed by another token (new scheme begins here) — rewind so outer loop parses it as a new challenge.
+          i = tokenStart;
+          break;
+        }
+        // Standalone token before comma/EOF (e.g. token68)
+        challengeEnd = afterKey;
+        continue;
+      }
+
+      i++; // consume '='
+      while (i < len && /\s/.test(header[i])) i++;
+      let value = "";
+      if (i < len && header[i] === '"') {
+        i++; // opening quote
+        while (i < len && header[i] !== '"') {
+          if (header[i] === "\\" && i + 1 < len) {
+            i++;
+          }
+          value += header[i];
+          i++;
+        }
+        if (i < len && header[i] === '"') i++; // closing quote
+      } else {
+        const vStart = i;
+        while (i < len && header[i] !== "," && !/\s/.test(header[i])) i++;
+        value = header.slice(vStart, i);
+      }
+      challengeEnd = i;
+      const lowerKey = key.toLowerCase();
+      if (lowerKey !== "__proto__" && lowerKey !== "constructor" && lowerKey !== "prototype") {
+        params[lowerKey] = value;
+      }
+    }
+
+    results.push({
+      scheme: scheme.toLowerCase(),
+      raw: header.slice(challengeStart, challengeEnd).trim(),
+      params,
+    });
+  }
+
+  return results;
 }
 
 /** Parses one Digest challenge (RFC 7616 auth-param list), honoring quoted-string escapes (\" and \\). */
 export function parseDigestChallenge(header: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  const text = header.replace(/^\s*Digest\s+/i, "");
-  let i = 0;
-  while (i < text.length) {
-    while (i < text.length && /[\s,]/.test(text[i])) i++;
-    const keyStart = i;
-    while (i < text.length && /[A-Za-z0-9_-]/.test(text[i])) i++;
-    const key = text.slice(keyStart, i).toLowerCase();
-    while (i < text.length && /\s/.test(text[i])) i++;
-    if (!key || text[i] !== "=") {
-      // skip garbage up to next comma
-      while (i < text.length && text[i] !== ",") i++;
-      continue;
-    }
-    i++; // '='
-    while (i < text.length && /\s/.test(text[i])) i++;
-    let value = "";
-    if (text[i] === '"') {
-      i++;
-      while (i < text.length && text[i] !== '"') {
-        if (text[i] === "\\" && i + 1 < text.length) {
-          i++;
-        }
-        value += text[i];
-        i++;
-      }
-      i++; // closing quote
-    } else {
-      const vStart = i;
-      while (i < text.length && text[i] !== "," && !/\s/.test(text[i])) i++;
-      value = text.slice(vStart, i);
-    }
-    if (key !== "__proto__" && key !== "constructor" && key !== "prototype") {
-      out[key] = value;
-    }
-  }
-  return out;
+  const trimmed = (header || "").trim();
+  const normalized = /^Digest\s+/i.test(trimmed) ? trimmed : `Digest ${trimmed}`;
+  const challenges = parseAuthChallenges(normalized);
+  const firstDigest = challenges.find((c) => c.scheme === "digest");
+  return firstDigest ? firstDigest.params : {};
 }
 
-/** Picks the Digest challenge among (possibly multiple) WWW-Authenticate headers, e.g. "Basic ..., Digest ...". */
+function digestAlgoRank(algo: string | undefined): number {
+  const a = (algo || "MD5").trim().toUpperCase();
+  if (a === "SHA-256") return 4;
+  if (a === "SHA-256-SESS") return 3;
+  if (a === "MD5") return 2;
+  if (a === "MD5-SESS") return 1;
+  return 0;
+}
+
+/**
+ * Picks the strongest supported Digest challenge among (possibly multiple) WWW-Authenticate headers,
+ * e.g. `Basic realm="My Digest Area", Digest realm="...", algorithm=SHA-256`.
+ */
 export function pickDigestChallenge(rawHeaders: string[] | undefined, joined: string | string[] | undefined): string | null {
   const candidates: string[] = [];
   if (rawHeaders) {
@@ -255,13 +345,17 @@ export function pickDigestChallenge(rawHeaders: string[] | undefined, joined: st
   if (candidates.length === 0 && joined) {
     candidates.push(...(Array.isArray(joined) ? joined : [joined]));
   }
+  const digests: ParsedAuthChallenge[] = [];
   for (const c of candidates) {
-    const idx = c.search(/(?:^|[\s,])Digest\s+/i);
-    if (idx >= 0) {
-      return c.slice(idx).replace(/^[\s,]+/, "");
+    for (const ch of parseAuthChallenges(c)) {
+      if (ch.scheme === "digest") {
+        digests.push(ch);
+      }
     }
   }
-  return null;
+  if (digests.length === 0) return null;
+  digests.sort((a, b) => digestAlgoRank(b.params.algorithm) - digestAlgoRank(a.params.algorithm));
+  return digests[0].raw;
 }
 
 function quoteDigestValue(value: string): string {
@@ -306,7 +400,7 @@ export function buildDigestAuthHeader(params: {
   if (algorithm.endsWith("-SESS")) {
     ha1 = digestHash(algorithm, `${ha1}:${nonce}:${cnonce}`);
   }
-  const bodyHash = digestHash(algorithm, (params.body ?? Buffer.alloc(0)).toString("latin1"));
+  const bodyHash = digestHash(algorithm, params.body ?? Buffer.alloc(0));
   const ha2 =
     qop === "auth-int"
       ? digestHash(algorithm, `${params.method.toUpperCase()}:${params.uri}:${bodyHash}`)
@@ -350,9 +444,12 @@ async function digestHttpRequest(options: {
   if (!options.username || /[\r\n\0:"]/.test(options.username) || options.username.length > 64) {
     throw new Error("Invalid developer username");
   }
+  // Resolve & pin ONCE so both the 401 probe and authenticated request always talk to the exact same LAN IP.
+  const pinnedIp = await resolveLanHost(options.host);
   // Step 1: unauthenticated probe with the SAME method (no body, no credentials) to obtain the challenge.
   const probe = await httpRequest({
     host: options.host,
+    pinnedIp,
     port: options.port,
     method: options.method,
     requestPath: options.requestPath,
@@ -367,6 +464,7 @@ async function digestHttpRequest(options: {
     // Device did not ask for auth: send the real request (with its body) once, still without credentials.
     return httpRequest({
       host: options.host,
+      pinnedIp,
       port: options.port,
       method: options.method,
       requestPath: options.requestPath,
@@ -393,6 +491,7 @@ async function digestHttpRequest(options: {
 
   const res = await httpRequest({
     host: options.host,
+    pinnedIp,
     port: options.port,
     method: options.method,
     requestPath: options.requestPath,

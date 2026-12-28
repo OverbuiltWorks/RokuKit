@@ -3,7 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import { DiagnosticSeverity, LogLevel, ProgramBuilder } from "brighterscript";
 import { runBrsIsolated } from "./brsSandbox";
-import { assertNoSymlinksOrEscapes, normalizePosixPath, readTextFileCapped } from "./security";
+import { assertNoSymlinksOrEscapes, normalizePosixPath, readTextFileCapped, safeBrighterScriptOverrides } from "./security";
 import { TestCaseResult, TestRunResult } from "./types";
 
 /** Upper bound on discovered test cases per run (bounded work for hostile projects). */
@@ -136,6 +136,7 @@ export async function runUnitTests(projectDirInput: string): Promise<TestRunResu
 
   const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), "rokukit-test-"));
   const builder = new ProgramBuilder();
+  builder.allowConsoleClearing = false;
 
   try {
     return await runUnitTestsInStaging(projectDir, stagingDir, builder, started, allStdout, allStderr, testResults);
@@ -168,9 +169,9 @@ async function runUnitTestsInStaging(
   {
     // Transpile source/ and tests/ BrighterScript (.bs) + copy .brs files into staging
     await builder.run({
+      ...safeBrighterScriptOverrides(stagingDir, []),
       cwd: projectDir,
       rootDir: projectDir,
-      stagingDir,
       files: [
         "manifest",
         "source/**/*.bs",
@@ -178,11 +179,9 @@ async function runUnitTestsInStaging(
         "tests/**/*.bs",
         "tests/**/*.brs",
       ],
-      createPackage: false,
       copyToStaging: true,
       sourceMap: false,
       retainStagingDir: true,
-      showDiagnosticsInConsole: false,
       logLevel: LogLevel.off,
     });
 

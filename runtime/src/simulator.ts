@@ -5,7 +5,7 @@ import { LogLevel, ProgramBuilder } from "brighterscript";
 import { runBrsIsolated } from "./brsSandbox";
 import { parseManifestFile } from "./manifest";
 import { renderSimulatedFramePng } from "./renderer";
-import { assertNoSymlinksOrEscapes, assertSafeOutputPath, readTextFileCapped } from "./security";
+import { assertNoSymlinksOrEscapes, assertSafeOutputPath, readTextFileCapped, safeBrighterScriptOverrides } from "./security";
 import {
   SimCatalogItem,
   SimRunResult,
@@ -454,6 +454,7 @@ export async function runChannelSimulation(options: RunSimOptions): Promise<SimR
 
   const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), "rokukit-sim-"));
   const builder = new ProgramBuilder();
+  builder.allowConsoleClearing = false;
   const brsOutput: string[] = [];
   const stepSnapshots = new Map<number, SimScreenState>();
   let initialState: SimScreenState | null = null;
@@ -461,15 +462,13 @@ export async function runChannelSimulation(options: RunSimOptions): Promise<SimR
 
   try {
     await builder.run({
+      ...safeBrighterScriptOverrides(stagingDir, []),
       cwd: projectDir,
       rootDir: projectDir,
-      stagingDir,
       files: ["manifest", "source/**/*.bs", "source/**/*.brs"],
-      createPackage: false,
       copyToStaging: true,
       sourceMap: false,
       retainStagingDir: true,
-      showDiagnosticsInConsole: false,
       logLevel: LogLevel.off,
     });
 

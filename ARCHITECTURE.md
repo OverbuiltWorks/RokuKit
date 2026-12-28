@@ -1,15 +1,18 @@
 # RokuKit Architecture (`v0.1.0`)
 
 ## Product Model
-`RokuKit` brings an `iSimKit`-style local build, simulate, test, lint, and real-device workflow to Roku development on Windows:
-1. **Compile & Package (`rokukit build`):** Compiles BrighterScript (`.bs`/`.brs`/SceneGraph `.xml`) via MIT `brighterscript`, runs strict typechecking, and packs a clean Roku `.zip` channel (rejecting symlinks, zip-slip paths, and personal path leaks).
-2. **Certification & Static Audit (`rokukit check`):** Runs `bsc` + `@rokucommunity/bslint` + Roku Channel Store static certification rules (`manifest` fields, FHD/HD splash & icon dimensions, `supports_input_launch=1` deep linking, package/texture size caps, clean-room/privacy hygiene).
-3. **Local Windows Simulation & Visual D-Pad Scripting (`rokukit run` & `rokukit test`):** Executes BrightScript logic & SceneGraph/2D rendering locally on Windows via `brs-engine` with deterministic D-pad remote scripts (`up/down/left/right/select/back/play/options/info`), PNG screenshot export, and automated unit/component test execution (`--json` output).
-4. **Physical Roku LAN Bridge (`rokukit device`):** Drives any Developer-Mode Roku over LAN via SSDP discovery, ECP (`:8060` keypress/launch/device-info), HTTP Digest Auth Developer Installer (`/plugin_install`, `/plugin_package` hardware `.pkg` signing, `/plugin_inspect` screenshots), and Telnet (`:8085` bounded live crash/debug logs) — never logging passwords or serials.
-5. **AI Agent MCP Server (`rokukit mcp`):** Stdio JSON-RPC 2.0 MCP server so local coding agents can build, cert-check, test, screenshot, and deploy Roku channels autonomously.
-6. **Native Obsidian Dark Desktop Studio (`src/RokuKit.App`):** `.NET 10` WPF hub with Live Channel Viewport + clickable Roku Remote, Certification Audit, Automated Tests, Physical Roku LAN panel, and 1-Click MCP config copy.
+
+RokuKit provides a local Windows build, simulation, certification audit, unit test, and LAN hardware workflow for Roku channels:
+
+1. **Compile & Package (`rokukit build`):** Compiles BrighterScript (`.bs`, `.brs`, SceneGraph `.xml`) via `brighterscript`, enforces 0 compile errors, blocks symlinks/junctions, zip-slip paths, and personal path/secret leaks, and writes a Roku `.zip` package with `fflate`.
+2. **Certification & Static Audit (`rokukit check`):** Runs `brighterscript` + `@rokucommunity/bslint` + static Roku Channel Store checks (`manifest` keys/versions, FHD/HD splash & icon header pixel dimensions, `supports_input_launch=1` deep linking, texture/package caps, deprecated APIs, symlink guard, and privacy scan).
+3. **Local Windows Simulation & Unit Tests (`rokukit run` & `rokukit test`):** Executes BrightScript logic in an isolated timed worker thread via `brs`, renders deterministic 720p/1080p PNG frames from D-pad scripts (`up/down/left/right/select/back/play/options/info/wait/deeplink/screenshot/assert-text`), and runs BrightScript unit tests with structured `--json` output.
+4. **Physical Roku LAN Bridge (`rokukit device`):** Drives Developer-Mode Roku hardware on the local LAN via SSDP discovery, ECP (`:8060`), RFC 7616 HTTP Digest Auth (`/plugin_install`, `/plugin_package`, `/plugin_inspect`), and bounded Telnet (`:8085`) log capture, with DNS pinning and secret/serial redaction.
+5. **Stdio MCP Server (`rokukit mcp`):** Bounded newline-delimited JSON-RPC 2.0 stdio server with `ROKUKIT_MCP_ROOTS` path confinement for local coding agents.
+6. **Windows Desktop Studio (`src/RokuKit.App`):** Native `.NET 10` WPF UI with live simulated viewport, clickable Roku remote, certification checklist, unit test runner, LAN hardware panel, Windows Job Object child lifecycle management, and 1-click MCP config copy.
 
 ## Repository Layout
-- `runtime/` — TypeScript/Node CLI, BrighterScript compiler/bundler, Roku Certification Linter, `brs-engine` runner & visual SceneGraph preview renderer, LAN ECP/HTTP-Digest/Telnet client, stdio MCP server, and exhaustive Node test suite.
-- `RokuKit.sln` + `src/RokuKit.Core` + `src/RokuKit.App` + `tests/RokuKit.Tests` — `.NET 10` (`net10.0-windows`) Obsidian Dark WPF Desktop Studio + Core process/device/manifest models & xUnit suite.
-- `samples/hello-channel/` — Clean built-in BrighterScript/SceneGraph sample channel used for live smoke & screenshot verification.
+
+- `runtime/` — TypeScript/Node CLI, BrighterScript compiler/packager, certification auditor, isolated `brs` worker runner & SceneGraph preview renderer, LAN ECP/HTTP-Digest/Telnet client, stdio MCP server, and Node test suite.
+- `RokuKit.sln`, `src/RokuKit.Core`, `src/RokuKit.App`, `tests/RokuKit.Tests` — `.NET 10` (`net10.0-windows`) WPF Desktop Studio, Core bridge/validators/Job Object wrapper, and xUnit test suite.
+- `samples/hello-channel/` — Built-in BrighterScript/SceneGraph sample channel used for smoke checks and tests.

@@ -7,6 +7,7 @@ import {
   assertNoSymlinksOrEscapes,
   assertSafeOutputPath,
   normalizePosixPath,
+  safeBrighterScriptOverrides,
   scanPrivacyLeaks,
   validateZipEntryPath,
 } from "./security";
@@ -47,9 +48,12 @@ function mapSeverity(sev?: DiagnosticSeverity): Severity {
   return "info";
 }
 
+const MAX_PACKAGE_RAW_BYTES = 128 * 1024 * 1024;
+
 function collectPackableFiles(stagingDir: string): Record<string, Uint8Array> {
   const entries: Record<string, Uint8Array> = {};
   const resolvedRoot = path.resolve(stagingDir);
+  let totalRawBytes = 0;
 
   function walk(dir: string): void {
     const items = fs.readdirSync(dir, { withFileTypes: true });
@@ -66,7 +70,7 @@ function collectPackableFiles(stagingDir: string): Record<string, Uint8Array> {
           continue;
         }
         walk(fullPath);
-      } else {
+      } else if (stat.isFile()) {
         if (EXCLUDED_PACKAGE_FILES.has(item.name.toLowerCase())) {
           continue;
         }
@@ -74,6 +78,10 @@ function collectPackableFiles(stagingDir: string): Record<string, Uint8Array> {
           continue;
         }
         validateZipEntryPath(rel);
+        totalRawBytes += stat.size;
+        if (totalRawBytes > MAX_PACKAGE_RAW_BYTES) {
+          throw new Error(`Staged channel files exceed the ${MAX_PACKAGE_RAW_BYTES / (1024 * 1024)} MB packaging ceiling`);
+        }
         entries[rel] = new Uint8Array(fs.readFileSync(fullPath));
       }
     }
@@ -170,12 +178,13 @@ export async function buildChannel(options: BuildOptions): Promise<BuildResult> 
 
   const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), "rokukit-build-"));
   const builder = new ProgramBuilder();
+  builder.allowConsoleClearing = false;
 
   try {
     await builder.run({
+      ...safeBrighterScriptOverrides(stagingDir, []),
       cwd: projectDir,
       rootDir: projectDir,
-      stagingDir,
       files: [
         "manifest",
         "source/**/*",
@@ -189,12 +198,11 @@ export async function buildChannel(options: BuildOptions): Promise<BuildResult> 
         "!**/*.test.bs",
         "!**/*.test.brs",
       ],
-      createPackage: false,
+      validate: true,
       copyToStaging: true,
       sourceMap: false,
       emitFullPaths: false,
       retainStagingDir: true,
-      showDiagnosticsInConsole: false,
       logLevel: LogLevel.off,
     });
 

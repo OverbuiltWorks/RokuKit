@@ -16,6 +16,10 @@ internal static class WindowsJobObject
 
     private static readonly Lazy<IntPtr> JobHandle = new(CreateKillOnCloseJob, LazyThreadSafetyMode.ExecutionAndPublication);
 
+    internal static int ExtendedLimitInfoStructSize => Marshal.SizeOf<JobObjectExtendedLimitInformationStruct>();
+
+    internal static bool IsJobHandleCreated => OperatingSystem.IsWindows() && JobHandle.Value != IntPtr.Zero;
+
     public static bool TryAssign(Process process)
     {
         if (!OperatingSystem.IsWindows())

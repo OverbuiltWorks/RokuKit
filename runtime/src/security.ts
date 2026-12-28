@@ -118,6 +118,58 @@ function isIgnoredDir(name: string, depth: number): boolean {
   return depth === 0 && IGNORED_ROOT_DIRS.has(lower);
 }
 
+/** Returns fs.lstatSync(p) or null when the path does not exist. Never follows symlinks (unlike existsSync). */
+export function lstatOrNull(targetPath: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when candidate is equal to or strictly inside root (lexical check).
+ * Correctly handles sibling prefixes (C:\foo vs C:\foobar -> false), Windows case-insensitive
+ * paths (c:\foo vs C:\FOO\bar -> true), and legitimate names starting with ".." (..hidden -> true).
+ */
+export function isPathInside(root: string, candidate: string): boolean {
+  const normRoot = path.resolve(root);
+  const normCand = path.resolve(candidate);
+  const rel =
+    process.platform === "win32"
+      ? path.win32.relative(normRoot, normCand)
+      : path.relative(normRoot, normCand);
+  if (rel === "") return true;
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || rel.startsWith("../")) {
+    return false;
+  }
+  return !path.isAbsolute(rel);
+}
+
+/**
+ * Hardened BrighterScript ProgramBuilder options that override any untrusted bsconfig.json fields
+ * (blocks arbitrary JS execution via require/plugins, SSRF via deploy, hangs via watch, manifest
+ * mutations via incrementBuildNumber, and out-of-staging writes via bslibDestinationDir / outDir).
+ */
+export function safeBrighterScriptOverrides(stagingDir: string, plugins: string[] = []): Record<string, unknown> {
+  return {
+    stagingDir,
+    stagingFolderPath: stagingDir,
+    outDir: stagingDir,
+    outFile: "channel.zip",
+    require: [],
+    plugins,
+    deploy: false,
+    watch: false,
+    createPackage: false,
+    retainDeploymentArchive: false,
+    incrementBuildNumber: false,
+    bslibDestinationDir: "source",
+    fix: false,
+    showDiagnosticsInConsole: false,
+  };
+}
+
 export function findSymlinksAndEscapes(rootDir: string): string[] {
   const resolvedRoot = path.resolve(rootDir);
   if (!fs.existsSync(resolvedRoot)) {
@@ -150,8 +202,7 @@ export function findSymlinksAndEscapes(rootDir: string): string[] {
       }
 
       const realEntry = fs.realpathSync(fullPath);
-      const relFromRealRoot = path.relative(realRoot, realEntry);
-      if (relFromRealRoot.startsWith("..") || path.isAbsolute(relFromRealRoot)) {
+      if (!isPathInside(realRoot, realEntry)) {
         violations.push(`Path escapes project root: ${rel}`);
         continue;
       }
@@ -176,33 +227,48 @@ export function assertNoSymlinksOrEscapes(rootDir: string): void {
 /**
  * Validates an output file path (zip, frames dir, pkg). Rejects:
  *  - control characters in the path
- *  - an existing symlink/junction at the destination itself
- *  - any symlink/junction between the project root and the destination when the destination is inside the project
- *    (e.g. --out project/dist/junction/x.zip writing outside the tree)
+ *  - an existing OR dangling symlink/junction at the destination itself (uses lstat, never existsSync)
+ *  - any existing OR dangling symlink/junction between the project root and the destination when inside the project
+ *  - any dangling symlink/junction ancestor anywhere in the path
  */
 export function assertSafeOutputPath(outPath: string, projectDir?: string): string {
   const resolvedOut = path.resolve(outPath);
   if (/[\0\r\n]/.test(resolvedOut)) {
     throw new Error("Output path contains control characters");
   }
-  if (fs.existsSync(resolvedOut) && fs.lstatSync(resolvedOut).isSymbolicLink()) {
+  const outStat = lstatOrNull(resolvedOut);
+  if (outStat?.isSymbolicLink()) {
     throw new Error(`Refusing to write through symlink/junction output path: ${path.basename(resolvedOut)}`);
   }
   if (projectDir) {
     const root = path.resolve(projectDir);
-    const rel = path.relative(root, resolvedOut);
-    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-      let cursor = root;
-      for (const seg of rel.split(path.sep).slice(0, -1)) {
-        cursor = path.join(cursor, seg);
-        if (!fs.existsSync(cursor)) break;
-        if (fs.lstatSync(cursor).isSymbolicLink()) {
-          throw new Error(
-            `Refusing output path through symlink/junction inside project: ${normalizePosixPath(path.relative(root, cursor))}`
-          );
+    if (isPathInside(root, resolvedOut)) {
+      const rel = path.relative(root, resolvedOut);
+      if (rel) {
+        let cursor = root;
+        for (const seg of rel.split(path.sep).slice(0, -1)) {
+          cursor = path.join(cursor, seg);
+          const segStat = lstatOrNull(cursor);
+          if (!segStat) break;
+          if (segStat.isSymbolicLink()) {
+            throw new Error(
+              `Refusing output path through symlink/junction inside project: ${normalizePosixPath(path.relative(root, cursor))}`
+            );
+          }
         }
       }
     }
+  }
+  // Reject any dangling symlink/junction ancestor anywhere above the target (even outside projectDir).
+  let ancestor = path.dirname(resolvedOut);
+  while (true) {
+    const aStat = lstatOrNull(ancestor);
+    if (aStat?.isSymbolicLink() && !fs.existsSync(ancestor)) {
+      throw new Error(`Refusing output path through dangling symlink/junction: ${path.basename(ancestor)}`);
+    }
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) break;
+    ancestor = parent;
   }
   return resolvedOut;
 }
@@ -474,8 +540,8 @@ export function redactSecrets(input: string, secrets: Array<string | undefined>)
       out = out.split(s).join("[REDACTED]");
     }
   }
-  // Redact Roku XML serial / device-id / MAC / user-chosen device-name tags if present in raw text
-  out = out.replace(new RegExp(`<(${SENSITIVE_DEVICE_TAGS})>[^<]*</\\1>`, "gi"), "<$1>[REDACTED]</$1>");
+  // Redact Roku XML serial / device-id / MAC / user-chosen device-name tags (with or without attributes)
+  out = out.replace(new RegExp(`<(${SENSITIVE_DEVICE_TAGS})(?:\\s[^>]*)?>[^<]*</\\1>`, "gi"), "<$1>[REDACTED]</$1>");
   // Redact any HTTP Authorization header value that might be echoed back
   out = out.replace(/(Authorization\s*:\s*)(Digest|Basic|Bearer)\s+[^\r\n]*/gi, "$1$2 [REDACTED]");
   // Redact SSDP USN / uuid identifiers (they embed the device serial)

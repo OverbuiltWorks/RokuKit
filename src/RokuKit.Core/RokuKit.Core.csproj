@@ -4,4 +4,8 @@
     <RootNamespace>RokuKit.Core</RootNamespace>
     <AssemblyName>RokuKit.Core</AssemblyName>
   </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="RokuKit.Tests" />
+  </ItemGroup>
 </Project>

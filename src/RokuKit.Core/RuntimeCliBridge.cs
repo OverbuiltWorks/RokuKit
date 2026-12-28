@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -105,17 +106,92 @@ public sealed partial class RuntimeCliBridge : IDisposable
         return null;
     }
 
-    public static string ResolveNodeExecutable()
+    public static string ResolveNodeExecutable(string? startDirectory = null)
     {
-        var programFilesNode = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            "nodejs",
-            "node.exe");
-        if (File.Exists(programFilesNode))
+        var baseDir = startDirectory ?? AppContext.BaseDirectory;
+        var exeName = OperatingSystem.IsWindows() ? "node.exe" : "node";
+
+        // 1. Optional bundled portable Node runtime next to RokuKit.App.exe
+        foreach (var bundled in new[]
         {
-            return programFilesNode;
+            Path.Combine(baseDir, "node", exeName),
+            Path.Combine(baseDir, exeName),
+        })
+        {
+            if (File.Exists(bundled))
+            {
+                return bundled;
+            }
         }
+
+        // 2. Active Node on PATH (honors nvm / fnm / volta / scoop / standard PATH installs)
+        var onPath = FindExecutableOnPath(exeName);
+        if (onPath is not null)
+        {
+            return onPath;
+        }
+
+        // 3. Standard Windows Node.js installer locations
+        if (OperatingSystem.IsWindows())
+        {
+            var candidates = new[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "nodejs", "node.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "nodejs", "node.exe"),
+            };
+            foreach (var c in candidates)
+            {
+                if (!string.IsNullOrWhiteSpace(c) && File.Exists(c))
+                {
+                    return c;
+                }
+            }
+        }
+
         return "node";
+    }
+
+    public static bool IsNodeAvailable(string? nodeExecutable = null)
+    {
+        var candidate = string.IsNullOrWhiteSpace(nodeExecutable) ? ResolveNodeExecutable() : nodeExecutable;
+        if (Path.IsPathRooted(candidate))
+        {
+            return File.Exists(candidate);
+        }
+        return FindExecutableOnPath(OperatingSystem.IsWindows() && !candidate.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            ? $"{candidate}.exe"
+            : candidate) is not null;
+    }
+
+    private static string? FindExecutableOnPath(string fileName)
+    {
+        var pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (string.IsNullOrWhiteSpace(pathEnv))
+        {
+            return null;
+        }
+        foreach (var rawDir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var dir = rawDir.Trim('"');
+            if (string.IsNullOrWhiteSpace(dir))
+            {
+                continue;
+            }
+            try
+            {
+                var full = Path.Combine(dir, fileName);
+                if (File.Exists(full))
+                {
+                    return full;
+                }
+            }
+            catch
+            {
+                // skip malformed PATH entries
+            }
+        }
+        return null;
     }
 
     /// <summary>Builds a <c>--name=value</c> argument; rejects control characters that could split argv.</summary>
@@ -525,7 +601,16 @@ public sealed partial class RuntimeCliBridge : IDisposable
         }
 
         using var process = new Process { StartInfo = psi };
-        process.Start();
+        try
+        {
+            process.Start();
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode is 2 or 3)
+        {
+            throw new InvalidOperationException(
+                $"Node.js was not found ('{NodeExecutable}'). Install Node.js 20+ from https://nodejs.org, ensure 'node' is on your PATH, and restart RokuKit.",
+                ex);
+        }
         WindowsJobObject.TryAssign(process);
         _running[process.Id] = process;
 
@@ -561,7 +646,14 @@ public sealed partial class RuntimeCliBridge : IDisposable
                 {
                     // ignore
                 }
-                await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+                try
+                {
+                    await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    // Do not deadlock teardown if a detached handle outlived the killed process tree
+                }
                 if (ct.IsCancellationRequested || _lifetime.IsCancellationRequested)
                 {
                     throw new OperationCanceledException("RokuKit CLI command was cancelled.", ct);
