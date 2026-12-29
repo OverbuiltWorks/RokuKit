@@ -1,5 +1,6 @@
 import { execFile } from "child_process";
 import * as dgram from "dgram";
+import * as dns from "dns";
 import * as http from "http";
 import * as net from "net";
 
@@ -23,12 +24,52 @@ export const isLoopback = (host: string): boolean => {
   return h === "localhost" || h === "::1" || (net.isIP(h) === 4 && h.startsWith("127."));
 };
 
+const isLoopbackIp = (address: string): boolean => {
+  const ip = address.toLowerCase().replace(/^\[|\]$/g, "");
+  return ip === "::1" || (net.isIP(ip) === 4 && ip.startsWith("127."));
+};
+
+const loopbackLookup: net.LookupFunction = (hostname, options, callback) => {
+  const opts = typeof options === "number" ? { family: options } : { ...options };
+  const cb = callback as (...args: unknown[]) => void;
+  dns.lookup(hostname, opts as dns.LookupOptions, (err, address, family) => {
+    if (err) return cb(err);
+    if (Array.isArray(address)) {
+      if (!address.length || address.some((a) => !isLoopbackIp(a.address))) {
+        const refused = new Error(LOCAL_ONLY) as NodeJS.ErrnoException;
+        refused.code = "ECONNREFUSED";
+        return cb(refused);
+      }
+      return cb(null, address);
+    }
+    if (!isLoopbackIp(address)) {
+      const refused = new Error(LOCAL_ONLY) as NodeJS.ErrnoException;
+      refused.code = "ECONNREFUSED";
+      return cb(refused);
+    }
+    return cb(null, address, family);
+  });
+};
+
+function parseLoopbackOrigin(raw: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" || !isLoopback(url.hostname) || url.username || url.password) return null;
+  if ((url.pathname && url.pathname !== "/") || url.search || url.hash) return null;
+  return url;
+}
+
 /** Accepts only http addresses on this computer as the target of a mapping. */
 export function parseMapHost(text: string): [string, string] {
   const m = /^([a-z0-9.-]{1,253})=(.+)$/i.exec(text.trim());
   if (!m) throw new Error(`--map-host needs name=http://127.0.0.1:port, not '${text.slice(0, 80)}'`);
-  const url = new URL(/^https?:\/\//i.test(m[2]) ? m[2] : `http://${m[2]}`);
-  if (url.protocol !== "http:" || !isLoopback(url.hostname)) throw new Error(`--map-host may only point at this computer, not '${url.host}'`);
+  const rawTarget = /^https?:\/\//i.test(m[2]) ? m[2] : `http://${m[2]}`;
+  const url = parseLoopbackOrigin(rawTarget);
+  if (!url) throw new Error(`--map-host may only point at this computer, not '${m[2].slice(0, 80)}'`);
   return [m[1].toLowerCase(), url.origin];
 }
 
@@ -56,7 +97,15 @@ export class NetBroker {
     }
     if (!this.opts.allowLocal || !/^https?:$/.test(url.protocol) || url.username || url.password) return null;
     const mapped = this.opts.mapHosts?.[url.hostname.toLowerCase()];
-    if (mapped) return new URL(url.pathname + url.search, mapped);
+    if (mapped) {
+      const base = parseLoopbackOrigin(mapped);
+      if (!base) return null;
+      const target = new URL(base.origin);
+      target.pathname = url.pathname;
+      target.search = url.search;
+      if (target.origin !== base.origin || target.protocol !== "http:" || !isLoopback(target.hostname)) return null;
+      return target;
+    }
     return url.protocol === "http:" && isLoopback(url.hostname) ? url : null;
   }
 
@@ -116,8 +165,27 @@ export class NetBroker {
       setImmediate(() => answer(-7, LOCAL_ONLY));
       return;
     }
+    const method = typeof m.method === "string" && /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(m.method) ? m.method.toUpperCase() : "";
+    if (!method) {
+      this.requests.set(id, null as unknown as http.ClientRequest);
+      setImmediate(() => answer(-3, "invalid HTTP method"));
+      return;
+    }
+    const headers: Record<string, string> = {};
+    if (m.headers && typeof m.headers === "object") {
+      for (const [k, v] of Object.entries(m.headers as Record<string, unknown>)) {
+        if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(k)) continue;
+        const lower = k.toLowerCase();
+        if (lower === "host" || (m.body && lower === "content-length")) continue;
+        const val = String(v ?? "");
+        if (/[\r\n\0]/.test(val)) continue;
+        headers[k] = val;
+      }
+    }
+    headers.host = url.host;
+    if (m.body) headers["content-length"] = String(m.body.length);
     try {
-      const req = http.request(url, { method: m.method, headers: { ...m.headers, host: url.host, ...(m.body ? { "content-length": String(m.body.length) } : {}) }, timeout: 65000 }, (res) => {
+      const req = http.request(url, { method, headers, timeout: 65000, lookup: loopbackLookup }, (res) => {
         const parts: Buffer[] = [];
         let size = 0;
         res.on("data", (d: Buffer) => {
@@ -145,25 +213,45 @@ export class NetBroker {
 
   private connect(id: number, host: string, port: number): void {
     const mapped = this.opts.mapHosts?.[host.toLowerCase()];
-    const to = mapped ? new URL(mapped) : null;
-    if (!this.opts.allowLocal || (!to && !isLoopback(host)) || !(port > 0 && port < 65536)) {
+    const to = mapped ? parseLoopbackOrigin(mapped) : null;
+    if (!this.opts.allowLocal || (mapped && !to) || (!to && !isLoopback(host)) || !Number.isInteger(port) || port < 1 || port > 65535) {
       setImmediate(() => this.out({ id, k: "fail", why: "refused" }));
       return;
     }
-    this.own(id, net.connect(to ? { host: "127.0.0.1", port: Number(to.port) } : { host: host === "localhost" ? "127.0.0.1" : host, port }), true);
+    const targetHost = to
+      ? to.hostname.replace(/^\[|\]$/g, "")
+      : host.toLowerCase() === "localhost"
+        ? "127.0.0.1"
+        : host.replace(/^\[|\]$/g, "");
+    const targetPort = to ? (to.port ? Number(to.port) : 80) : port;
+    if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+      setImmediate(() => this.out({ id, k: "fail", why: "refused" }));
+      return;
+    }
+    this.own(id, net.connect({ host: targetHost, port: targetPort, lookup: loopbackLookup }), true);
   }
   private own(id: number, s: net.Socket, tell: boolean): void {
+    const prev = this.sockets.get(id);
+    if (prev && prev !== s) prev.destroy();
     this.sockets.set(id, s);
     s.setNoDelay(true);
     if (tell) s.on("connect", () => this.out({ id, k: "open" }));
     s.on("data", (d) => this.out({ id, k: "data", data: new Uint8Array(d) }));
     s.on("end", () => this.out({ id, k: "end" }));
+    s.on("close", () => {
+      if (this.sockets.get(id) === s) this.sockets.delete(id);
+    });
     s.on("error", (e: NodeJS.ErrnoException) => this.out({ id, k: "fail", why: e.code === "ECONNREFUSED" ? "refused" : "reset" }));
   }
   private listen(id: number, port: number): void {
-    if (!this.opts.allowLocal) {
+    if (!this.opts.allowLocal || !Number.isInteger(port) || port < 0 || port > 65535) {
       this.out({ id, k: "fail", why: "refused" });
       return;
+    }
+    const prev = this.servers.get(id);
+    if (prev) {
+      prev.close();
+      this.servers.delete(id);
     }
     const server = net.createServer((s) => {
       const caller = this.nextCaller++;
@@ -176,7 +264,11 @@ export class NetBroker {
   }
 
   private bind(id: number, port: number): void {
-    if (!this.opts.allowLocal || this.grams.has(id)) return;
+    if (!this.opts.allowLocal || !Number.isInteger(port) || port < 0 || port > 65535) {
+      this.out({ id, k: "fail", why: "refused" });
+      return;
+    }
+    if (this.grams.has(id)) return;
     const s = dgram.createSocket({ type: "udp4", reuseAddr: true });
     s.on("message", (data, from) => this.out({ id, k: "gram", data: new Uint8Array(data), host: from.address, port: from.port }));
     s.on("error", () => this.out({ id, k: "fail", why: "refused" }));
@@ -184,13 +276,15 @@ export class NetBroker {
     this.grams.set(id, s);
   }
   private gram(id: number, host: string, port: number, data: Uint8Array): void {
-    if (!this.opts.allowLocal) return;
-    this.bind(id, 0);
+    if (!this.opts.allowLocal || !Number.isInteger(port) || port < 1 || port > 65535) return;
     // A broadcast or a multicast stays on this computer.
-    const last = Number(host.split(".")[3]);
-    const first = Number(host.split(".")[0]);
-    const everybody = host === "255.255.255.255" || last === 255 || (first >= 224 && first < 240);
+    let everybody = false;
+    if (net.isIP(host) === 4) {
+      const octets = host.split(".").map(Number);
+      everybody = host === "255.255.255.255" || octets[3] === 255 || (octets[0] >= 224 && octets[0] < 240);
+    }
     if (!everybody && !isLoopback(host)) return;
+    this.bind(id, 0);
     this.grams.get(id)?.send(data, port, "127.0.0.1", () => {});
   }
 
@@ -203,20 +297,35 @@ export class NetBroker {
   }
 
   /** The newest picture of an HLS stream on this computer, for Video nodes in frames. Needs ffmpeg; null without it. */
-  async grab(raw: string, ffmpeg = "ffmpeg"): Promise<{ width: number; height: number; data: Buffer } | null> {
+  async grab(raw: string, ffmpeg = "ffmpeg", depth = 0): Promise<{ width: number; height: number; data: Buffer } | null> {
+    if (depth > 4) return null;
     const url = this.resolve(raw);
     if (!url) return null;
     const list = await this.text(url);
     if (!list) return null;
     const lines = list.toString("utf8").split(/\r?\n/).filter(Boolean);
     const nested = lines.find((l) => !l.startsWith("#") && /\.m3u8(\?|$)/i.test(l));
-    if (nested) return this.grab(new URL(nested, raw).toString(), ffmpeg);
+    if (nested) {
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(nested, raw).toString();
+      } catch {
+        return null;
+      }
+      return this.grab(nextUrl, ffmpeg, depth + 1);
+    }
     const init = lines.map((l) => /^#EXT-X-MAP:.*URI="([^"]+)"/.exec(l)?.[1]).filter(Boolean).pop();
     const last = lines.filter((l) => !l.startsWith("#")).pop();
     if (!last) return null;
     const parts: Buffer[] = [];
     for (const name of init ? [init, last] : [last]) {
-      const at = this.resolve(new URL(name, raw).toString());
+      let target: string;
+      try {
+        target = new URL(name, raw).toString();
+      } catch {
+        return null;
+      }
+      const at = this.resolve(target);
       const got = at && (await this.text(at));
       if (!got) return null;
       parts.push(got);
@@ -244,13 +353,36 @@ export class NetBroker {
   }
   private text(url: URL): Promise<Buffer | null> {
     return new Promise((done) => {
-      const req = http.get(url, { timeout: 10000 }, (res) => {
+      let settled = false;
+      const finish = (v: Buffer | null) => {
+        if (settled) return;
+        settled = true;
+        done(v);
+      };
+      const req = http.get(url, { timeout: 10000, lookup: loopbackLookup }, (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          req.destroy();
+          finish(null);
+          return;
+        }
         const parts: Buffer[] = [];
-        res.on("data", (d: Buffer) => parts.push(d));
-        res.on("end", () => done(res.statusCode === 200 ? Buffer.concat(parts) : null));
+        let size = 0;
+        res.on("data", (d: Buffer) => {
+          size += d.length;
+          if (size > MAX_BODY) {
+            req.destroy();
+            finish(null);
+          } else parts.push(d);
+        });
+        res.on("end", () => finish(Buffer.concat(parts)));
+        res.on("error", () => finish(null));
       });
-      req.on("timeout", () => req.destroy());
-      req.on("error", () => done(null));
+      req.on("timeout", () => {
+        req.destroy();
+        finish(null);
+      });
+      req.on("error", () => finish(null));
     });
   }
 }

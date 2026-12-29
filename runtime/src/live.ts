@@ -111,18 +111,23 @@ export class LiveChannel {
     const manifest = parseManifestFile(projectDir);
     if (!manifest) throw new Error("The channel has no manifest");
     const { dir, errors } = await stageChannel(projectDir);
+    let worker: Worker | null = null;
+    let port1: MessagePort | null = null;
+    let broker: NetBroker | null = null;
     try {
       if (errors.length) throw new Error(`The channel does not compile: ${errors.slice(0, 5).join("; ")}`);
       const files = brsFiles(path.join(dir, "source"));
       if (!files.length) throw new Error("The channel has no scripts in source/");
       const width = Math.max(320, Math.min(1920, Math.round(opts.width ?? 1920)));
       const height = Math.max(180, Math.min(1080, Math.round(opts.height ?? 1080)));
-      const { port1, port2 } = new MessageChannel();
+      const channel = new MessageChannel();
+      port1 = channel.port1;
+      const port2 = channel.port2;
       const shared = new SharedArrayBuffer(4);
       const resolutions = (manifest.entries.ui_resolutions ?? "hd").toLowerCase();
       const design = resolutions.includes("fhd") ? { w: 1920, h: 1080 } : { w: 1280, h: 720 };
       const virtual = !opts.net?.allowLocal;
-      const worker = new Worker(path.join(__dirname, "liveWorker.js"), {
+      worker = new Worker(path.join(__dirname, "liveWorker.js"), {
         workerData: {
           root: dir.replace(/\\/g, "/"),
           files: files.map((f) => f.replace(/\\/g, "/")),
@@ -147,19 +152,23 @@ export class LiveChannel {
       worker.stderr.resume();
       const signal = new Int32Array(shared);
       let live: LiveChannel;
-      const broker = new NetBroker(opts.net ?? { allowLocal: false }, (e) => live.send({ t: "net", e }));
+      broker = new NetBroker(opts.net ?? { allowLocal: false }, (e) => live.send({ t: "net", e }));
       live = new LiveChannel(worker, port1, signal, broker, dir, opts, width, height, virtual);
-      port1.on("message", (m) => live.hear(m));
+      const livePort = port1;
+      livePort.on("message", (m) => live.hear(m));
       worker.on("error", (e) => live.finish("crash", e.message));
       worker.on("exit", () => {
         // Its last words may still be on their way: the news that it ended travels faster.
-        for (let m; (m = receiveMessageOnPort(port1)); ) live.hear(m.message);
+        for (let m; (m = receiveMessageOnPort(livePort)); ) live.hear(m.message);
         live.finish("exit", null);
       });
       // Up to the first moment the channel waits.
       await live.settle();
       return live;
     } catch (e) {
+      port1?.close();
+      broker?.close();
+      if (worker) await worker.terminate().catch(() => {});
       fs.rmSync(dir, { recursive: true, force: true });
       throw e;
     }

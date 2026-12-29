@@ -14,6 +14,7 @@ public static class McpFraming
         "cert_check",
         "run_tests",
         "run_channel_script",
+        "party_test",
         "device_info",
         "device_install",
         "device_keypress",

@@ -53,6 +53,7 @@ export class PartyRelay {
   async start(): Promise<this> {
     this.server = http.createServer((req, res) => void this.web(req, res).catch(() => res.destroy()));
     this.server.on("upgrade", (req, socket, head) => {
+      socket.on("error", () => socket.destroy());
       const m = /^\/ws\/([A-Z0-9]{3,8})\/pad$/i.exec((req.url ?? "").split("?")[0]);
       const room = m && this.rooms.get(m[1].toUpperCase());
       const ws = acceptWebSocket(req, socket, head);
@@ -103,7 +104,13 @@ export class PartyRelay {
       const text = JSON.stringify(body);
       res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(text) }).end(text);
     };
-    const url = new URL(req.url ?? "/", "http://relay");
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", "http://relay");
+    } catch {
+      return answer(400, { error: "bad url" });
+    }
+    if (this.requests.length >= 5000) this.requests.shift();
     this.requests.push(`${req.method} ${url.pathname}`);
     if (this.down) {
       req.socket.destroy();
@@ -135,6 +142,7 @@ export class PartyRelay {
     }
     if (m[2] === "send") {
       for (const part of Array.isArray(body.out) ? body.out.slice(0, 60) : []) {
+        if (!part || typeof part !== "object") continue;
         const to = [...room.phones.values()].filter((p) => part.id === 0 || p.id === part.id);
         if (part.id === 0 && part.keep) room.keptAll = part.d;
         for (const p of to) {
@@ -155,14 +163,18 @@ export class PartyRelay {
     if (!room.events.length && same) {
       room.waiting?.();
       await new Promise<void>((ok) => {
-        const timer = setTimeout(ok, this.opts.pollMs ?? 20000);
-        room.waiting = () => {
+        let done = false;
+        const wake = () => {
+          if (done) return;
+          done = true;
           clearTimeout(timer);
+          if (room.waiting === wake) room.waiting = null;
           ok();
         };
-        res.on("close", () => room.waiting?.());
+        const timer = setTimeout(wake, this.opts.pollMs ?? 20000);
+        room.waiting = wake;
+        res.once("close", wake);
       });
-      room.waiting = null;
     }
     if (this.down || res.destroyed) {
       req.socket.destroy();
@@ -220,6 +232,7 @@ export class PartyRelay {
   }
 
   async stop(): Promise<void> {
+    for (const r of this.rooms.values()) r.waiting?.();
     for (const ws of this.sockets) ws.destroy();
     this.server.closeAllConnections();
     await new Promise<void>((ok) => this.server.close(() => ok()));

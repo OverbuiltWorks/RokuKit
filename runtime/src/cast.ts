@@ -335,7 +335,7 @@ export class CastSegmenter {
     now.sort((a, b) => a.pts - b.pts || (a.kind === "video" ? -1 : 1));
     // The picture comes first, whatever sound belongs a moment before it.
     const first = now.findIndex((f) => f.kind === "video");
-    now.unshift(...now.splice(first, 1));
+    if (first > 0) now.unshift(...now.splice(first, 1));
     const tracks = this.silence !== false || this.sound !== null;
     const discontinuity = this.nextNumber > 0 && (this.broken || (this.tracks !== null && this.tracks !== tracks));
     if (discontinuity) this.breaks++;
@@ -412,6 +412,8 @@ export interface CastOptions extends SegmentOptions, CastEvents {
   newCodeForEachTv?: boolean;
   /** Segments that must exist before a TV is told to play. Default 2. */
   readySegments?: number;
+  /** How long a disconnected TV session token remains valid for reconnect, in ms. Default 120000 (2 minutes). */
+  sessionTimeoutMs?: number;
 }
 export interface CastStats {
   segments: number;
@@ -434,6 +436,7 @@ interface Session {
   control: WsConnection | null;
   held: Set<CastKey>;
   downloads: number;
+  disconnectedAt: number;
 }
 
 export class RokuCastBridge {
@@ -453,10 +456,14 @@ export class RokuCastBridge {
   private readonly maxTvs: number;
   private readonly rotate: boolean;
   private readonly ready: number;
+  private readonly sessionTimeoutMs: number;
   private secret = "";
   private id = "";
   private server: http.Server | null = null;
   private udp: dgram.Socket | null = null;
+  private pendingUdp: dgram.Socket | null = null;
+  private gen = 0;
+  private stopPromise: Promise<void> | null = null;
   private discovery: CastStats["discovery"] = "off";
   private readonly timers: NodeJS.Timeout[] = [];
   private readonly sessions = new Map<string, Session>();
@@ -484,6 +491,7 @@ export class RokuCastBridge {
     this.rotate = o.newCodeForEachTv === true;
     this.media = new CastSegmenter(o);
     this.ready = Math.round(between(o.readySegments, 2, 1, this.media.window));
+    this.sessionTimeoutMs = Math.round(between(o.sessionTimeoutMs, 2 * MINUTE, 50, 30 * MINUTE));
     for (const k of ["onKey", "onState", "onConnect", "onDisconnect", "onCode", "onKeyFrameNeeded", "onProblem"] as const) (this as CastEvents)[k] = o[k] as never;
     this.media.onSegment = () => this.segmentMade();
     this.media.onKeyFrameNeeded = () => this.onKeyFrameNeeded?.();
@@ -510,6 +518,9 @@ export class RokuCastBridge {
 
   async start(): Promise<void> {
     if (this.server) return;
+    if (this.stopPromise) await this.stopPromise;
+    if (this.server) return;
+    const gen = ++this.gen;
     const server = http.createServer({ maxHeaderSize: 8192, headersTimeout: 5000, requestTimeout: 10_000, keepAliveTimeout: 15_000 }, (req, res) => this.request(req, res));
     server.maxConnections = MAX_CONNECTIONS;
     server.on("connection", (s) => this.caller(s));
@@ -517,9 +528,19 @@ export class RokuCastBridge {
     server.on("clientError", (_e, socket) => socket.destroy());
     const listen = (port: number) =>
       new Promise<void>((ok, no) => {
-        server.once("error", no);
+        const onError = (e: Error) => {
+          server.off("close", onClose);
+          no(e);
+        };
+        const onClose = () => {
+          server.off("error", onError);
+          ok();
+        };
+        server.once("error", onError);
+        server.once("close", onClose);
         server.listen(port, this.bind, () => {
-          server.off("error", no);
+          server.off("error", onError);
+          server.off("close", onClose);
           ok();
         });
       });
@@ -530,43 +551,79 @@ export class RokuCastBridge {
         return listen(0);
       });
     } catch (e) {
-      this.server = null;
+      if (this.server === server) this.server = null;
       throw e;
     }
-    if (this.server !== server) return;
+    const abortStart = async () => {
+      if (server.listening) {
+        server.closeAllConnections();
+        await new Promise<void>((done) => server.close(() => done()));
+      }
+    };
+    if (this.server !== server || this.gen !== gen) return abortStart();
     server.on("error", (e) => this.onProblem?.(`The stream server reported: ${e.message}`));
     this.id = crypto.randomBytes(9).toString("base64url");
     this.newCode();
-    if (this.udpPort > 0) await this.listenForTvs();
+    if (this.udpPort > 0) await this.listenForTvs(gen);
+    if (this.server !== server || this.gen !== gen) return abortStart();
     this.every(1000, () => this.beacon());
     this.every(4000, () => this.checkControls());
     this.every(250, () => this.checkLive());
   }
 
   async stop(): Promise<void> {
+    this.gen++;
     const server = this.server;
-    if (!server) return;
+    const udp = this.udp;
+    const pendingUdp = this.pendingUdp;
     this.server = null;
+    this.udp = null;
+    this.pendingUdp = null;
+    if (!server && !udp && !pendingUdp) {
+      if (this.stopPromise) await this.stopPromise;
+      return;
+    }
     for (const t of this.timers.splice(0)) clearInterval(t);
     for (const s of [...this.sessions.values()]) this.dismiss(s, "stopped");
     this.secret = "";
     this.discovery = "off";
     this.isLive = false;
     this.media.clear();
-    const udp = this.udp;
-    this.udp = null;
-    if (udp) await new Promise<void>((done) => udp.close(() => done()));
-    await new Promise<void>((done) => {
-      server.close(() => done());
-      server.closeIdleConnections();
-      // A moment for the last "bye", then whoever is still there is cut off.
-      setTimeout(() => {
-        for (const s of this.sockets) s.destroy();
-      }, 200);
-    });
-    for (const m of [this.callers, this.tries, this.asks]) m.clear();
-    this.wrong = [];
-    this.pausedUntil = 0;
+    const run = (async () => {
+      for (const u of new Set([udp, pendingUdp])) {
+        if (!u) continue;
+        await new Promise<void>((done) => {
+          try {
+            u.close(() => done());
+          } catch {
+            done();
+          }
+        });
+      }
+      if (server) {
+        const toClose = new Set(this.sockets);
+        await new Promise<void>((done) => {
+          // A moment for the last "bye", then whoever is still there is cut off.
+          const killTimer = setTimeout(() => {
+            for (const s of toClose) s.destroy();
+          }, 200).unref();
+          server.close(() => {
+            clearTimeout(killTimer);
+            done();
+          });
+          server.closeIdleConnections();
+        });
+      }
+      for (const m of [this.callers, this.tries, this.asks]) m.clear();
+      this.wrong = [];
+      this.pausedUntil = 0;
+    })();
+    this.stopPromise = run;
+    try {
+      await run;
+    } finally {
+      if (this.stopPromise === run) this.stopPromise = null;
+    }
   }
 
   /** One H.264 access unit in Annex B, without B-frames. False when it could not be used. */
@@ -648,25 +705,45 @@ export class RokuCastBridge {
 
   // ---- discovery
 
-  private listenForTvs(): Promise<void> {
+  private listenForTvs(gen: number): Promise<void> {
     return new Promise((done) => {
       const s = dgram.createSocket({ type: "udp4", reuseAddr: true });
+      this.pendingUdp = s;
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (this.pendingUdp === s) this.pendingUdp = null;
+        done();
+      };
       const failed = (e: Error) => {
-        this.discovery = "unavailable";
-        this.udp = null;
+        if (this.gen === gen) {
+          this.discovery = "unavailable";
+          this.udp = null;
+          this.onProblem?.(`TVs cannot find this computer by themselves (UDP ${this.udpPort}: ${(e as NodeJS.ErrnoException).code ?? "error"}). Pairing by address still works.`);
+        }
         try {
           s.close();
         } catch {
           // It never opened.
         }
-        this.onProblem?.(`TVs cannot find this computer by themselves (UDP ${this.udpPort}: ${(e as NodeJS.ErrnoException).code ?? "error"}). Pairing by address still works.`);
-        done();
+        finish();
       };
       s.once("error", failed);
+      s.once("close", finish);
       s.on("message", (data, from) => this.asked(data, from));
       s.bind(this.udpPort, this.bind === "::" ? "0.0.0.0" : this.bind, () => {
         s.off("error", failed);
         s.on("error", () => {});
+        if (this.gen !== gen || !this.server) {
+          try {
+            s.close();
+          } catch {
+            // Already closed.
+          }
+          finish();
+          return;
+        }
         try {
           s.setBroadcast(true);
         } catch {
@@ -674,7 +751,7 @@ export class RokuCastBridge {
         }
         this.udp = s;
         this.discovery = "on";
-        done();
+        finish();
       });
     });
   }
@@ -733,7 +810,16 @@ export class RokuCastBridge {
   private find(url: string | undefined): { session: Session; file: string } | null {
     const m = /^\/s\/([A-Za-z0-9_-]{43})\/(live\.m3u8|control|\d{1,12}\.ts)(?:\?.*)?$/.exec(url ?? "");
     if (!m) return null;
-    for (const session of this.sessions.values()) if (sameSecret(session.token, m[1])) return { session, file: m[2] };
+    const now = Date.now();
+    for (const session of [...this.sessions.values()]) {
+      if (sameSecret(session.token, m[1])) {
+        if (!session.control && session.disconnectedAt > 0 && now - session.disconnectedAt >= this.sessionTimeoutMs) {
+          this.sessions.delete(session.token);
+          return null;
+        }
+        return { session, file: m[2] };
+      }
+    }
     return null;
   }
 
@@ -767,7 +853,14 @@ export class RokuCastBridge {
     if (!data) return this.json(res, 404, { error: "not found" });
     if (session.downloads >= MAX_DOWNLOADS) return this.json(res, 429, { error: "too many downloads" });
     session.downloads++;
-    res.on("close", () => session.downloads--);
+    let released = false;
+    const releaseDownload = () => {
+      if (released) return;
+      released = true;
+      session.downloads = Math.max(0, session.downloads - 1);
+    };
+    res.once("close", releaseDownload);
+    res.once("finish", releaseDownload);
     this.segmentFetches++;
     this.lastFetched = Math.max(this.lastFetched, n);
     const headers: http.OutgoingHttpHeaders = { "Content-Type": "video/mp2t", "Accept-Ranges": "bytes" };
@@ -831,7 +924,7 @@ export class RokuCastBridge {
     if (known) this.dismiss(known, "replaced");
     while (this.sessions.size >= this.maxTvs) this.dismiss(this.sessions.values().next().value!, "replaced");
     const token = crypto.randomBytes(32).toString("base64url");
-    this.sessions.set(token, { token, address: ip, control: null, held: new Set(), downloads: 0 });
+    this.sessions.set(token, { token, address: ip, control: null, held: new Set(), downloads: 0, disconnectedAt: now });
     if (this.rotate && !known) this.newCode();
     this.json(res, 200, { v: 1, token, stream: `/s/${token}/live.m3u8`, control: `/s/${token}/control`, name: this.name });
   }
@@ -863,7 +956,13 @@ export class RokuCastBridge {
       if (session.control !== ws) return;
       session.control = null;
       this.release(session);
-      this.onDisconnect?.(code === 1000 || code === 1001 ? "closed" : "lost");
+      const clean = code === 1000 || code === 1001;
+      if (clean) {
+        this.sessions.delete(session.token);
+      } else {
+        session.disconnectedAt = Date.now();
+      }
+      this.onDisconnect?.(clean ? "closed" : "lost");
     };
     ws.handlers.bytes = () => ws.close(1003, "text only");
     ws.handlers.text = (text) => {
@@ -872,6 +971,7 @@ export class RokuCastBridge {
       this.heard(session, ws, text);
     };
     session.control = ws;
+    session.disconnectedAt = 0;
     this.sendStatus(session);
     if (!old) this.onConnect?.({ address: session.address });
   }
@@ -909,8 +1009,14 @@ export class RokuCastBridge {
     this.say(s, { t: "status", ...this.status, live: this.isLive });
   }
   private checkControls(): void {
-    for (const s of this.sessions.values()) {
-      if (!s.control) continue;
+    const now = Date.now();
+    for (const s of [...this.sessions.values()]) {
+      if (!s.control) {
+        if (s.disconnectedAt > 0 && now - s.disconnectedAt >= this.sessionTimeoutMs) {
+          this.sessions.delete(s.token);
+        }
+        continue;
+      }
       if (!s.control.alive) s.control.destroy();
       else {
         s.control.alive = false;
@@ -998,12 +1104,13 @@ function own(c: ChildProcess): ChildProcess {
   return c;
 }
 
-function tryRun(file: string, args: string[], ms: number): Promise<{ code: number | null; out: string; missing: boolean }> {
+function tryRun(file: string, args: string[], ms: number, onSpawn?: (c: ChildProcess) => void): Promise<{ code: number | null; out: string; missing: boolean }> {
   return new Promise((done) => {
     let out = "";
     let missing = false;
     const c = own(spawn(file, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }));
-    const timer = setTimeout(() => c.kill("SIGKILL"), ms);
+    onSpawn?.(c);
+    const timer = setTimeout(() => c.kill("SIGKILL"), ms).unref();
     const add = (d: Buffer) => (out = (out + d.toString("utf8")).slice(-4000));
     c.stdout!.on("data", add);
     c.stderr!.on("data", add);
@@ -1019,8 +1126,10 @@ function tryRun(file: string, args: string[], ms: number): Promise<{ code: numbe
   });
 }
 
+const MAX_FLV_BUFFER = 16 * 1024 * 1024;
+
 /** Reads FLV as ffmpeg writes it to a pipe: it gives every packet with its size and time, so nothing waits for the next one. */
-class FlvReader {
+export class FlvReader {
   private rest: Buffer = Buffer.alloc(0);
   private started = false;
   private avc: AvcConfig | null = null;
@@ -1029,15 +1138,20 @@ class FlvReader {
 
   take(d: Buffer): void {
     this.rest = this.rest.length ? Buffer.concat([this.rest, d]) : d;
+    if (this.rest.length > MAX_FLV_BUFFER) throw new Error("FLV stream buffer exceeded 16 MB");
     let at = 0;
     if (!this.started) {
       if (this.rest.length < 13) return;
       if (this.rest.toString("latin1", 0, 3) !== "FLV") throw new Error("ffmpeg did not send FLV");
-      at = this.rest.readUInt32BE(5) + 4;
+      const headerSize = this.rest.readUInt32BE(5);
+      if (headerSize < 9 || headerSize > 65536) throw new Error("Invalid FLV header size");
+      if (this.rest.length < headerSize + 4) return;
+      at = headerSize + 4;
       this.started = true;
     }
     while (this.rest.length >= at + 15) {
       const size = this.rest.readUIntBE(at + 1, 3);
+      if (size > MAX_FLV_BUFFER - 15) throw new Error("FLV packet exceeds 16 MB limit");
       if (this.rest.length < at + 15 + size) break;
       const ms = (this.rest.readUIntBE(at + 4, 3) | (this.rest[at + 7] << 24)) >> 0;
       this.packet(this.rest[at] & 31, ms, this.rest.subarray(at + 11, at + 11 + size));
@@ -1061,6 +1175,11 @@ class FlvReader {
   }
 }
 
+/** True when an older ffmpeg (< 5.1) rejects `-fps_mode` and needs `-vsync` instead. */
+export function needsLegacyVsync(stderr: string): boolean {
+  return /unrecognized option.*fps_mode|option.*fps_mode.*not found/i.test(stderr);
+}
+
 /** Encodes with the ffmpeg that is installed on this computer. RokuKit does not contain it. */
 export class FfmpegSource {
   state: "idle" | "starting" | "running" | "not-installed" | "failed" | "stopped" = "idle";
@@ -1069,6 +1188,8 @@ export class FfmpegSource {
   seconds = 0;
   droppedFrames = 0;
   private child: ChildProcess | null = null;
+  private probeChild: ChildProcess | null = null;
+  private fpsArgs: string[] = ["-fps_mode", "cfr"];
   private stopping: Promise<void> | null = null;
   private base = 0;
   private hasBase = false;
@@ -1097,7 +1218,9 @@ export class FfmpegSource {
     if (this.o.source === "input" && !this.o.input?.length) return this.fail("No input for ffmpeg was given.");
     this.state = "starting";
     this.stopping = null;
-    const file = await FfmpegSource.find(this.o.ffmpeg);
+    this.fpsArgs = ["-fps_mode", "cfr"];
+    const file = await this.findFfmpeg(this.o.ffmpeg);
+    if (this.wasStopped()) return { ok: false, reason: "failed", message: "Stopped." };
     if (!file) {
       this.state = "not-installed";
       return { ok: false, reason: "not-installed", message: "ffmpeg is not installed. Install it from ffmpeg.org, or set FFMPEG_PATH to where it is." };
@@ -1107,6 +1230,24 @@ export class FfmpegSource {
     if (!encoder) return this.fail("This ffmpeg has no H.264 encoder that works here.");
     this.encoder = encoder;
     return this.launch(file, encoder);
+  }
+  private async runProbe(file: string, args: string[], ms: number): Promise<{ code: number | null; out: string; missing: boolean }> {
+    let active: ChildProcess | null = null;
+    try {
+      return await tryRun(file, args, ms, (c) => {
+        active = c;
+        this.probeChild = c;
+        if (this.wasStopped()) c.kill("SIGKILL");
+      });
+    } finally {
+      if (this.probeChild === active) this.probeChild = null;
+    }
+  }
+  private async findFfmpeg(explicit?: string): Promise<string | null> {
+    const given = explicit || process.env.FFMPEG_PATH;
+    const file = given || "ffmpeg";
+    const r = await this.runProbe(file, ["-hide_banner", "-version"], 10_000);
+    return !r.missing && r.code === 0 && /ffmpeg version/i.test(r.out) ? file : null;
   }
   private wasStopped(): boolean {
     return (this.state as string) === "stopped";
@@ -1118,10 +1259,22 @@ export class FfmpegSource {
 
   /** An encoder that is listed may still not work, for example without the graphics card it is for. So try it. */
   private async pickEncoder(file: string): Promise<string | null> {
+    const probe = (e: string) =>
+      this.runProbe(
+        file,
+        ["-v", "error", "-f", "lavfi", "-i", `color=black:s=${this.width}x${this.height}:r=${this.fps}`, "-frames:v", "3", ...this.encoding(e), ...this.fpsArgs, "-f", "null", "-"],
+        15_000
+      );
     for (const e of [...(this.o.hardware ? HARDWARE : []), ...SOFTWARE]) {
-      const r = await tryRun(file, ["-v", "error", "-f", "lavfi", "-i", `color=black:s=${this.width}x${this.height}:r=${this.fps}`, "-frames:v", "3", ...this.encoding(e), "-f", "null", "-"], 15_000);
-      if (!r.missing && r.code === 0) return e;
+      let r = await probe(e);
       if (this.wasStopped()) return null;
+      if (!r.missing && r.code !== 0 && this.fpsArgs[0] === "-fps_mode" && needsLegacyVsync(r.out)) {
+        // FFmpeg < 5.1 uses -vsync cfr instead of -fps_mode cfr.
+        this.fpsArgs = ["-vsync", "cfr"];
+        r = await probe(e);
+        if (this.wasStopped()) return null;
+      }
+      if (!r.missing && r.code === 0) return e;
     }
     return null;
   }
@@ -1148,7 +1301,7 @@ export class FfmpegSource {
     const raw = this.o.source === "raw";
     const args = [
       "-hide_banner", "-v", "error", ...(raw ? [] : ["-nostdin"]), "-fflags", "nobuffer", ...this.inputs(),
-      ...this.encoding(encoder), "-fps_mode", "cfr", "-r", String(this.fps),
+      ...this.encoding(encoder), ...this.fpsArgs, "-r", String(this.fps),
       ...(raw ? ["-an"] : ["-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2"]),
       "-max_interleave_delta", "500000", "-flush_packets", "1", "-flvflags", "no_duration_filesize+no_sequence_end", "-f", "flv", "pipe:1",
     ];
@@ -1216,13 +1369,18 @@ export class FfmpegSource {
 
   stop(): Promise<void> {
     this.state = "stopped";
-    const c = this.child;
-    if (!c) return this.stopping ?? Promise.resolve();
-    this.stopping ??= new Promise((done) => {
-      c.once("close", () => done());
-      c.once("error", () => done());
-      c.kill("SIGKILL");
-    });
+    const procs = [this.child, this.probeChild].filter((c): c is ChildProcess => c !== null && c.exitCode === null && c.signalCode === null);
+    if (!procs.length) return this.stopping ?? Promise.resolve();
+    this.stopping ??= Promise.all(
+      procs.map(
+        (c) =>
+          new Promise<void>((done) => {
+            c.once("close", () => done());
+            c.once("error", () => done());
+            c.kill("SIGKILL");
+          })
+      )
+    ).then(() => undefined);
     return this.stopping;
   }
 }
@@ -1279,7 +1437,7 @@ export async function runCastCli(args: string[]): Promise<number> {
   const limits: Record<string, [number, number]> = { fps: [1, 60], bitrate: [200, 20_000], segment: [0.25, 10], window: [3, 30], "start-offset": [0, 60], port: [1, 65535], seconds: [1, 1e6] };
   for (const [name, [min, max]] of Object.entries(limits)) {
     const v = given.get(name);
-    if (v !== undefined && !(Number(v) >= min && Number(v) <= max)) return wrong(`--${name} is a number from ${min} to ${max}`);
+    if (v !== undefined && (!v.trim() || !(Number(v) >= min && Number(v) <= max))) return wrong(`--${name} is a number from ${min} to ${max}`);
   }
   const number = (name: string) => (given.has(name) ? Number(given.get(name)) : undefined);
   const segmentSeconds = number("segment") ?? 1;
@@ -1307,6 +1465,7 @@ export async function runCastCli(args: string[]): Promise<number> {
   process.once("SIGINT", quit);
   process.once("SIGTERM", quit);
   let ticker: NodeJS.Timeout | undefined;
+  let limitTimer: NodeJS.Timeout | undefined;
   try {
     await bridge.start();
     const got = await source.start();
@@ -1318,7 +1477,7 @@ export async function runCastCli(args: string[]): Promise<number> {
     console.log(`Address: ${bridge.addresses.map((a) => `${a}:${bridge.port}`).join("  ") || `port ${bridge.port}, but this computer has no local network`}`);
     console.log("Open the player on the TV and enter the code. Ctrl+C ends.");
     const limit = number("seconds");
-    if (limit) setTimeout(quit, limit * 1000).unref();
+    if (limit) limitTimer = setTimeout(quit, limit * 1000).unref();
     // The clock of the picture as it leaves this computer. Film it together with the TV to see the delay.
     if (process.stdout.isTTY) ticker = setInterval(() => process.stdout.write(`\rclock ${time(source.seconds)}  `), 100);
     return await ended;
@@ -1326,6 +1485,7 @@ export async function runCastCli(args: string[]): Promise<number> {
     console.error(`Could not start: ${(e as Error).message}`);
     return 1;
   } finally {
+    clearTimeout(limitTimer);
     clearInterval(ticker);
     process.off("SIGINT", quit);
     process.off("SIGTERM", quit);

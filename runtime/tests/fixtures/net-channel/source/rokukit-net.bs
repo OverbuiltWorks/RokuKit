@@ -49,6 +49,7 @@ end function
 
 ' Splits ws://host:port/path. Invalid when it is not an address this file can open.
 function rkSplitUrl(url as string) as object
+    if Instr(1, url, Chr(13)) > 0 or Instr(1, url, Chr(10)) > 0 or Instr(1, url, " ") > 0 or Instr(1, url, Chr(9)) > 0 then return invalid
     at = Instr(1, url, "://")
     if at = 0 then return invalid
     scheme = LCase(Left(url, at - 1))
@@ -59,11 +60,17 @@ function rkSplitUrl(url as string) as object
         path = Mid(rest, slash)
         rest = Left(rest, slash - 1)
     end if
+    if Instr(1, rest, "@") > 0 or Instr(1, rest, "?") > 0 or Instr(1, rest, "#") > 0 then return invalid
     port = 80
     if scheme = "https" or scheme = "wss" then port = 443
     colon = Instr(1, rest, ":")
     if colon > 0
-        port = Val(Mid(rest, colon + 1), 10)
+        portstr = Mid(rest, colon + 1)
+        if portstr = "" or Len(portstr) > 5 then return invalid
+        for i = 1 to Len(portstr)
+            if Instr(1, "0123456789", Mid(portstr, i, 1)) = 0 then return invalid
+        end for
+        port = Val(portstr, 10)
         rest = Left(rest, colon - 1)
     end if
     if rest = "" or port < 1 or port > 65535 then return invalid
@@ -108,6 +115,7 @@ class RkHttp
         if method = "POST" then headers["Content-Type"] = "application/json"
         if rkIsMap(opts)
             limit = rkNumber(opts.timeoutms, limit)
+            if limit < 100 then limit = 100
             if rkIsMap(opts.headers) then headers.Append(opts.headers)
         end if
         t.SetUrl(url)
@@ -197,6 +205,7 @@ class RkRoomHost
     private nextat = 0 as integer
     private epoch = "" as string
     private lastsend = 0 as integer
+    private batchmax = 60 as integer
 
     ' saved: { code, token } of an earlier run, to get the same room back within two minutes.
     sub new(port as object, relay as string, app as string, saved = invalid as dynamic)
@@ -267,26 +276,46 @@ class RkRoomHost
         ' A few times a second at most, however much there is to say: every request costs the relay something.
         if now - m.lastsend >= 120 and not m.http.busy("send") and (m.out.Count() > 0 or m.latestorder.Count() > 0)
             parts = []
-            while m.out.Count() > 0 and parts.Count() < 60
+            while m.out.Count() > 0 and parts.Count() < m.batchmax
                 parts.Push(m.out.Shift())
             end while
-            while m.latestorder.Count() > 0 and parts.Count() < 60
+            while m.latestorder.Count() > 0 and parts.Count() < m.batchmax
                 key = m.latestorder.Shift()
                 parts.Push({ id: Val(key, 10), d: m.latest[key], keep: true })
                 m.latest.Delete(key)
             end while
             m.lastsend = now
             m.sending = parts
-            m.http.postJson(m.relay + "/api/tv/" + m.code + "/send", { out: parts }, "send", { headers: { "x-room-token": m.token } })
+            if not m.http.postJson(m.relay + "/api/tv/" + m.code + "/send", { out: parts }, "send", { headers: { "x-room-token": m.token } })
+                m.requeueSending()
+            end if
         end if
         return events
     end function
 
     private sending = invalid as dynamic
 
+    private sub requeueSending()
+        if m.sending = invalid then return
+        ' Not delivered. What is newer goes first, so only fill in what nothing newer replaced.
+        for each p in m.sending
+            if p.keep = true
+                key = p.id.ToStr()
+                if m.latest[key] = invalid
+                    m.latestorder.Push(key)
+                    m.latest[key] = p.d
+                end if
+            else if m.out.Count() < 400
+                m.out.Push(p)
+            end if
+        end for
+        m.sending = invalid
+    end sub
+
     ' Tells the phones that the room is over.
     sub close()
         if m.token <> "" and m.stage <> "closed" then m.http.postJson(m.relay + "/api/tv/" + m.code + "/end", {}, "end", { headers: { "x-room-token": m.token }, timeoutms: 3000 })
+        m.sending = invalid
         m.stage = "closed"
         m.online = false
     end sub
@@ -322,29 +351,29 @@ class RkRoomHost
         end if
         if r.status = 404 or r.status = 401
             ' The relay does not know this room any more. Ask for it again; phones that are still there come back by themselves.
+            if r.tag = "send" then m.sending = invalid
             m.stage = "opening"
             return events
         end if
         if not r.ok
+            if r.tag = "send" and m.sending <> invalid
+                if r.status = 413 and m.sending.Count() > 1
+                    nextmax = m.sending.Count() \ 2
+                    if nextmax < 1 then nextmax = 1
+                    if nextmax < m.batchmax then m.batchmax = nextmax
+                    m.requeueSending()
+                    return events
+                else if r.status >= 400 and r.status < 500 and r.status <> 429 and r.status <> 408
+                    ' Permanent 4xx (or a single message larger than the relay limit): drop it so later messages can flow.
+                    m.sending = invalid
+                    return events
+                end if
+            end if
             if m.online
                 m.online = false
                 events.Push({ kind: "offline" })
             end if
-            if r.tag = "send" and m.sending <> invalid
-                ' Not delivered. What is newer goes first, so only fill in what nothing newer replaced.
-                for each p in m.sending
-                    if p.keep = true
-                        key = p.id.ToStr()
-                        if m.latest[key] = invalid
-                            m.latestorder.Push(key)
-                            m.latest[key] = p.d
-                        end if
-                    else if m.out.Count() < 400
-                        m.out.Push(p)
-                    end if
-                end for
-                m.sending = invalid
-            end if
+            if r.tag = "send" then m.requeueSending()
             m.backOff(now)
             return events
         end if
@@ -353,6 +382,13 @@ class RkRoomHost
             events.Push({ kind: "online" })
         end if
         m.failures = 0
+        if r.tag = "send"
+            m.sending = invalid
+            if m.batchmax < 60
+                m.batchmax = m.batchmax * 2
+                if m.batchmax > 60 then m.batchmax = 60
+            end if
+        end if
         if r.tag = "poll"
             epoch = rkText(r.json.epoch, 40)
             if m.epoch <> "" and epoch <> m.epoch
@@ -413,6 +449,7 @@ class RkWebSocket
     private deadline = 0 as integer
     private pingat = 0 as integer
     private waiting = false as boolean
+    private wantwrite = false as boolean
     private maxbytes = 1048576 as integer
 
     sub new(port as object)
@@ -438,7 +475,8 @@ class RkWebSocket
         m.sock.SetMessagePort(m.port)
         m.sock.SetSendToAddress(address)
         m.sock.NotifyReadable(true)
-        m.sock.NotifyWritable(true)
+        m.wantwrite = false
+        m.syncWritable(true)
         m.id = m.sock.GetID()
         m.state = "connecting"
         m.deadline = m.clock.TotalMilliseconds() + 8000
@@ -536,7 +574,9 @@ class RkWebSocket
         ask = "GET " + m.url.path + " HTTP/1.1" + nl + "Host: " + m.url.host + ":" + m.url.port.ToStr() + nl
         ask = ask + "Upgrade: websocket" + nl + "Connection: Upgrade" + nl + "Sec-WebSocket-Version: 13" + nl + "Sec-WebSocket-Key: " + key + nl
         for each name in m.headers
-            ask = ask + name + ": " + m.headers[name] + nl
+            cleanname = name.Replace(Chr(13), "").Replace(Chr(10), "")
+            cleanval = rkText(m.headers[name], 2048).Replace(Chr(13), "").Replace(Chr(10), "")
+            if cleanname <> "" then ask = ask + cleanname + ": " + cleanval + nl
         end for
         b = CreateObject("roByteArray")
         b.FromAsciiString(ask + nl)
@@ -568,7 +608,9 @@ class RkWebSocket
                 if LCase(Left(line, colon - 1)) = "sec-websocket-accept" then good = Mid(line, colon + 1).Trim() = m.accept
             end if
         end for
-        if Instr(1, lines[0], " 101") = 0 or not good then return m.fail(1002, "refused: " + Left(lines[0], 60))
+        statusline = lines[0]
+        is101 = UCase(Left(statusline, 12)) = "HTTP/1.1 101" and (Len(statusline) = 12 or Mid(statusline, 13, 1) = " ")
+        if not is101 or not good then return m.fail(1002, "refused: " + Left(statusline, 60))
         m.inbox = m.inbox.Slice(cut, size)
         m.state = "open"
         m.waiting = false
@@ -611,11 +653,16 @@ class RkWebSocket
                 if not last then return m.failWith(events, 1002, "broken control frame")
                 if what = 9
                     m.frame(10, body)
+                else if what = 10
+                    ' pong: liveness already updated above
                 else if what = 8
+                    if length = 1 then return m.failWith(events, 1002, "broken close frame")
                     code = 1005
                     if length >= 2 then code = body[0] * 256 + body[1]
                     m.frame(8, body)
                     return m.failWith(events, code, "closed by the other side")
+                else
+                    return m.failWith(events, 1002, "unknown control frame")
                 end if
             else
                 if what > 2 then return m.failWith(events, 1002, "unknown frame")
@@ -682,6 +729,14 @@ class RkWebSocket
         return true
     end function
 
+    private sub syncWritable(want as boolean)
+        if m.sock = invalid then return
+        if want <> m.wantwrite
+            m.wantwrite = want
+            m.sock.NotifyWritable(want)
+        end if
+    end sub
+
     private sub flush()
         while m.sock <> invalid and m.outbox.Count() > 0 and m.state <> "connecting"
             b = m.outbox[0]
@@ -692,6 +747,7 @@ class RkWebSocket
             m.outbox.Shift()
             m.outat = 0
         end while
+        m.syncWritable(m.state = "connecting" or m.outbox.Count() > 0)
     end sub
 
     private function failWith(events as object, code as integer, why as string) as object
@@ -715,6 +771,7 @@ class RkWebSocket
         m.outbox = []
         m.outat = 0
         m.waiting = false
+        m.wantwrite = false
     end sub
 end class
 

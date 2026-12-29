@@ -130,6 +130,7 @@ export class Native extends (BrsComponent as { new (name: string): any }) {
 /** roByteArray, which the interpreter does not have. Indexed like an array. */
 export class ByteArray extends Native {
   bytes: Uint8Array;
+  private readonly need: (n: number) => void;
   constructor(bytes: Uint8Array = new Uint8Array(0)) {
     super("roByteArray");
     this.bytes = bytes;
@@ -140,6 +141,7 @@ export class ByteArray extends Native {
       next.set(this.bytes);
       this.bytes = next;
     };
+    this.need = need;
     this.define("ifByteArray", [
       fn("FromAsciiString", "s", (_, s) => void (this.bytes = new Uint8Array(Buffer.from(s, "utf8")))),
       fn("ToAsciiString", "", () => Buffer.from(this.bytes).toString("utf8")),
@@ -149,7 +151,9 @@ export class ByteArray extends Native {
       fn("ToBase64String", "", () => Buffer.from(this.bytes).toString("base64")),
       fn("GetSignedByte", "i", (_, i) => ((this.bytes[i] ?? 0) << 24) >> 24),
       fn("GetSignedLong", "i", (_, i) => (((this.bytes[i] ?? 0) | ((this.bytes[i + 1] ?? 0) << 8) | ((this.bytes[i + 2] ?? 0) << 16) | ((this.bytes[i + 3] ?? 0) << 24)) | 0)),
-      fn("SetResize", "ib", (_, n) => need(n)),
+      fn("SetResize", "ib", (_, n) => {
+        if (n >= 0) need(n);
+      }),
       fn("Slice", "i?i", (_, a, b) => new ByteArray(this.bytes.slice(a, b))),
       fn("ReadFile", "s", (it, p) => {
         const data = readChannelFile(it, p);
@@ -183,12 +187,9 @@ export class ByteArray extends Native {
     return v === undefined ? invalid : int(v);
   }
   set(index: any, value: any): any {
-    const i = index.getValue();
-    if (i >= this.bytes.length) {
-      const next = new Uint8Array(i + 1);
-      next.set(this.bytes);
-      this.bytes = next;
-    }
+    const i = Math.trunc(index.getValue());
+    if (!Number.isFinite(i) || i < 0) return invalid;
+    if (i >= this.bytes.length) this.need(i + 1);
     this.bytes[i] = toJs(value) & 255;
     return invalid;
   }

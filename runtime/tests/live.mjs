@@ -654,6 +654,399 @@ await test("unit tests can read the data files of the channel, and a link that a
   });
 });
 
+await test("NetBroker: blocks protocol-relative/backslash SSRF, bad mapHosts, invalid ports, header collisions and cyclic playlists", async () => {
+  const { NetBroker, parseMapHost } = require("../dist/netBroker.js");
+  for (const bad of [
+    "api.example.com=http://user:pass@127.0.0.1:8080",
+    "api.example.com=http://127.0.0.1:8080/prefix",
+    "api.example.com=https://127.0.0.1:8080",
+    "api.example.com=http://169.254.169.254:80",
+  ]) {
+    assert.throws(() => parseMapHost(bad), /only point at this computer/, bad);
+  }
+  assert.deepEqual(parseMapHost("API.Example.com=127.0.0.1:8080"), ["api.example.com", "http://127.0.0.1:8080"]);
+
+  const events = [];
+  const broker = new NetBroker(
+    {
+      allowLocal: true,
+      mapHosts: {
+        "api.example.com": "http://127.0.0.1:8080",
+        "bad-host.example": "http://169.254.169.254:80",
+        "bad-scheme.example": "https://127.0.0.1:8080",
+        "bad-creds.example": "http://u:p@127.0.0.1:8080",
+      },
+    },
+    (e) => events.push(e)
+  );
+  try {
+    for (const tricky of [
+      "https://api.example.com//169.254.169.254/latest/meta-data/",
+      "https://api.example.com/\\169.254.169.254/latest/meta-data/",
+      "http://api.example.com//@169.254.169.254/",
+    ]) {
+      const resolved = broker.resolve(tricky);
+      assert.ok(resolved, tricky);
+      assert.equal(resolved.origin, "http://127.0.0.1:8080", tricky);
+      assert.equal(resolved.hostname, "127.0.0.1", tricky);
+    }
+    assert.equal(broker.resolve("https://bad-host.example/a"), null);
+    assert.equal(broker.resolve("https://bad-scheme.example/a"), null);
+    assert.equal(broker.resolve("https://bad-creds.example/a"), null);
+
+    // Invalid ports / non-loopback mapped hosts never throw uncaught RangeError.
+    broker.handle({ op: "tcp-open", id: 1, host: "bad-host.example", port: 80 });
+    broker.handle({ op: "tcp-open", id: 2, host: "127.0.0.1", port: 80.5 });
+    broker.handle({ op: "tcp-listen", id: 3, port: 99999 });
+    broker.handle({ op: "udp-bind", id: 4, port: -1 });
+    broker.handle({ op: "udp-send", id: 5, host: "not-an-ip", port: 99999, data: new Uint8Array([1]) });
+    broker.handle({ op: "http", id: 6, method: "GET\r\nEvil: 1", url: "http://127.0.0.1:8080/", headers: {} });
+    await new Promise((r) => setTimeout(r, 30));
+    for (const id of [1, 2, 3, 4]) assert.ok(events.some((e) => e.id === id && e.k === "fail"), `id ${id}`);
+    assert.ok(events.some((e) => e.id === 6 && e.k === "http" && e.status === -3));
+
+    // Cyclic .m3u8 stops cleanly at depth cap and mixed-case Host headers cannot override url.host.
+    let hits = 0;
+    let seenHost = "";
+    const srv = http.createServer((req, res) => {
+      hits++;
+      seenHost = String(req.headers.host ?? "");
+      if (req.url === "/loop.m3u8") {
+        res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl" }).end("#EXTM3U\nloop.m3u8\n");
+      } else {
+        res.writeHead(200).end("ok");
+      }
+    });
+    await new Promise((ok) => srv.listen(0, "127.0.0.1", ok));
+    const port = srv.address().port;
+    try {
+      const grabbed = await broker.grab(`http://127.0.0.1:${port}/loop.m3u8`);
+      assert.equal(grabbed, null);
+      assert.ok(hits > 0 && hits <= 6, `cyclic m3u8 requested ${hits} times`);
+      broker.handle({ op: "http", id: 7, method: "GET", url: `http://127.0.0.1:${port}/ping`, headers: { Host: "evil.example", "X-Bad": "a\r\nb" } });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(seenHost, `127.0.0.1:${port}`);
+    } finally {
+      await new Promise((ok) => srv.close(ok));
+    }
+  } finally {
+    broker.close();
+  }
+});
+
+await test("RkWebSocket: disables NotifyWritable when idle, rejects fake 101 & reserved control opcodes, hardens rkSplitUrl", async () => {
+  // 1. Live channel verifying zero idle roSocketEvent spin (NotifyWritable turned off after handshake/send)
+  let serverWs = null;
+  const wsSrv = http.createServer();
+  wsSrv.on("upgrade", (req, socket, head) => {
+    const ws = acceptWebSocket(req, socket, head);
+    if (!ws) return;
+    serverWs = ws;
+    ws.handlers.text = (t) => {
+      if (t === "ping-me") ws.send("pong-back");
+      else if (t === "bad-ctrl") socket.write(Buffer.from([0x8b, 0x00]));
+    };
+  });
+  await new Promise((ok) => wsSrv.listen(0, "127.0.0.1", ok));
+  const wsPort = wsSrv.address().port;
+
+  // 2. Raw TCP server returning deceptive "HTTP/1.1 404 Not Found 101" with a valid Sec-WebSocket-Accept
+  const crypto = require("node:crypto");
+  const net = require("node:net");
+  const fakeSrv = net.createServer((sock) => {
+    let buf = "";
+    sock.on("data", (d) => {
+      buf += d.toString("latin1");
+      if (!buf.includes("\r\n\r\n")) return;
+      const key = /Sec-WebSocket-Key:\s*([^\r\n]+)/i.exec(buf)?.[1]?.trim() ?? "";
+      const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+      sock.end(`HTTP/1.1 404 Not Found 101\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    });
+  });
+  await new Promise((ok) => fakeSrv.listen(0, "127.0.0.1", ok));
+  const fakePort = fakeSrv.address().port;
+
+  const dir = path.join(tmp, "ws-busy-check");
+  fs.mkdirSync(path.join(dir, "source"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "manifest"), "title=WsCheck\nmajor_version=1\nminor_version=0\nbuild_version=1\nrsg_version=1.3\n");
+  fs.copyFileSync(path.join(REPO, "sdk", "rokukit-net.bs"), path.join(dir, "source", "rokukit-net.bs"));
+  fs.writeFileSync(
+    path.join(dir, "source", "main.bs"),
+    `sub Main(args as object)
+    port = CreateObject("roMessagePort")
+    ' Validate rkSplitUrl hardening
+    bad1 = rkSplitUrl("ws://127.0.0.1:80abc/x") = invalid
+    bad2 = rkSplitUrl("ws://127.0.0.1:80/x" + Chr(13) + Chr(10) + "Evil: 1") = invalid
+    bad3 = rkSplitUrl("ws://user@127.0.0.1:80/x") = invalid
+    print "SPLIT " + bad1.ToStr() + " " + bad2.ToStr() + " " + bad3.ToStr()
+
+    ' Deceptive 404 ... 101 must fail with 1002
+    fake = new RkWebSocket(port)
+    fake.open("ws://127.0.0.1:${fakePort}/x")
+    clock = CreateObject("roTimespan")
+    while clock.TotalMilliseconds() < 1500
+        msg = wait(50, port)
+        for each e in fake.handle(msg)
+            print "FAKE " + e.kind + " " + rkNumber(e.code, 0).ToStr()
+            if e.kind = "closed" then exit while
+        end for
+        for each e in fake.tick()
+            print "FAKE " + e.kind + " " + rkNumber(e.code, 0).ToStr()
+            if e.kind = "closed" then exit while
+        end for
+    end while
+
+    ' Real WS: after open + echo, idle wait(60, port) must NOT spin on roSocketEvent
+    ws = new RkWebSocket(port)
+    ws.open("ws://127.0.0.1:${wsPort}/ws", { "X-Test": "ok" + Chr(13) + Chr(10) + "Injected: bad" })
+    gotEcho = false
+    idleEvents = 0
+    idleStarted = 0
+    sentBad = false
+    clock.Mark()
+    while clock.TotalMilliseconds() < 2500
+        msg = wait(60, port)
+        if gotEcho and not sentBad and type(msg) = "roSocketEvent" then idleEvents = idleEvents + 1
+        events = ws.handle(msg)
+        events.Append(ws.tick())
+        for each e in events
+            if e.kind = "open"
+                ws.sendText("ping-me")
+            else if e.kind = "text" and e.text = "pong-back"
+                gotEcho = true
+                idleStarted = clock.TotalMilliseconds()
+            else if e.kind = "closed"
+                print "CLOSED " + e.code.ToStr()
+                return
+            end if
+        end for
+        if gotEcho and not sentBad and clock.TotalMilliseconds() - idleStarted >= 250
+            print "IDLE_EVENTS " + idleEvents.ToStr()
+            sentBad = true
+            ws.sendText("bad-ctrl")
+        end if
+    end while
+end sub\n`
+  );
+  try {
+    await live(dir, { net: { allowLocal: true } }, async (tv) => {
+      const end = Date.now() + 5000;
+      while (!tv.ended && Date.now() < end) await tv.advance(50);
+      const lines = said(tv);
+      assert.ok(lines.includes("SPLIT true true true"), lines.join("\n"));
+      assert.ok(lines.includes("FAKE closed 1002"), lines.join("\n"));
+      assert.ok(lines.includes("IDLE_EVENTS 0"), `expected 0 idle socket wakeups, got: ${lines.join("\n")}`);
+      assert.ok(lines.includes("CLOSED 1002"), lines.join("\n"));
+      assert.deepEqual(tv.problems(), []);
+    });
+  } finally {
+    serverWs?.destroy();
+    await new Promise((ok) => wsSrv.close(ok));
+    await new Promise((ok) => fakeSrv.close(ok));
+  }
+});
+
+await test("RkRoomHost: splits oversized 413 batches and drops permanent 400 items without wedging", async () => {
+  const received = [];
+  let saw413 = 0;
+  let saw400 = 0;
+  const mockRelay = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+    if (req.url === "/api/tv/room") {
+      res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ v: 1, code: "TEST1", token: "t".repeat(40), join: "http://relay/TEST1" }));
+      return;
+    }
+    if (req.url.startsWith("/api/tv/TEST1/poll")) {
+      setTimeout(() => {
+        if (!res.destroyed) res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ epoch: "e1", events: [] }));
+      }, 150);
+      return;
+    }
+    if (req.url === "/api/tv/TEST1/send") {
+      const out = body.out ?? [];
+      if (out.length > 2) {
+        saw413++;
+        res.writeHead(413, { "content-type": "application/json" }).end('{"error":"too big"}');
+        return;
+      }
+      if (out.some((p) => p.d && p.d.bad === true)) {
+        saw400++;
+        res.writeHead(400, { "content-type": "application/json" }).end('{"error":"bad payload"}');
+        return;
+      }
+      for (const p of out) if (p.d && p.d.seq !== undefined) received.push(p.d.seq);
+      res.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}');
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}');
+  });
+  await new Promise((ok) => mockRelay.listen(0, "127.0.0.1", ok));
+  const port = mockRelay.address().port;
+  const dir = path.join(tmp, "room-413-check");
+  fs.mkdirSync(path.join(dir, "source"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "manifest"), "title=RoomCheck\nmajor_version=1\nminor_version=0\nbuild_version=1\nrsg_version=1.3\n");
+  fs.copyFileSync(path.join(REPO, "sdk", "rokukit-net.bs"), path.join(dir, "source", "rokukit-net.bs"));
+  fs.writeFileSync(
+    path.join(dir, "source", "main.bs"),
+    `sub Main(args as object)
+    port = CreateObject("roMessagePort")
+    room = new RkRoomHost(port, "http://127.0.0.1:${port}", "test")
+    room.open()
+    phase = 0
+    phaseAt = 0
+    clock = CreateObject("roTimespan")
+    while clock.TotalMilliseconds() < 4000
+        msg = wait(40, port)
+        events = room.handle(msg)
+        events.Append(room.tick())
+        for each e in events
+            if e.kind = "ready" and phase = 0
+                phase = 1
+                phaseAt = clock.TotalMilliseconds()
+                for i = 1 to 5
+                    room.send(0, { seq: i })
+                end for
+            end if
+        end for
+        if phase = 1 and clock.TotalMilliseconds() - phaseAt >= 900
+            phase = 2
+            phaseAt = clock.TotalMilliseconds()
+            room.send(0, { bad: true })
+        else if phase = 2 and clock.TotalMilliseconds() - phaseAt >= 300
+            phase = 3
+            phaseAt = clock.TotalMilliseconds()
+            room.send(0, { seq: 99 })
+        else if phase = 3 and clock.TotalMilliseconds() - phaseAt >= 500
+            print "DONE"
+            room.close()
+            return
+        end if
+    end while
+end sub\n`
+  );
+  try {
+    await live(dir, { net: { allowLocal: true } }, async (tv) => {
+      const end = Date.now() + 6000;
+      while (!tv.ended && Date.now() < end) await tv.advance(50);
+      assert.ok(said(tv).includes("DONE"), said(tv).join("\n"));
+      assert.ok(saw413 >= 1, "expected initial 5-item batch to hit 413 and split");
+      assert.equal(saw400, 1, "bad item hits 400 once and is dropped");
+      assert.deepEqual([...received].sort((a, b) => a - b), [1, 2, 3, 4, 5, 99], `received: ${received}`);
+      assert.deepEqual(tv.problems(), []);
+    });
+  } finally {
+    await new Promise((ok) => mockRelay.close(ok));
+  }
+});
+
+await test("PartyRelay: concurrent long-poll teardown never clobbers the newer poll waiter", async () => {
+  const relay = await new rk.PartyRelay({ pollMs: 5000 }).start();
+  try {
+    const reqJson = (method, urlPath, headers = {}, body) =>
+      new Promise((ok, no) => {
+        const req = http.request(`${relay.origin}${urlPath}`, { method, headers }, (res) => {
+          const parts = [];
+          res.on("data", (d) => parts.push(d));
+          res.on("end", () => ok({ status: res.statusCode, json: JSON.parse(Buffer.concat(parts).toString("utf8")) }));
+        });
+        req.on("error", no);
+        req.end(body ? JSON.stringify(body) : undefined);
+      });
+    const opened = (await reqJson("POST", "/api/tv/room", {}, { v: 1, app: "test" })).json;
+    const auth = { "x-room-token": opened.token };
+    const first = (await reqJson("GET", `/api/tv/${opened.code}/poll?after=0&epoch=`, auth)).json;
+    const pollA = reqJson("GET", `/api/tv/${opened.code}/poll?after=0&epoch=${first.epoch}`, auth);
+    await new Promise((r) => setTimeout(r, 40));
+    const pollB = reqJson("GET", `/api/tv/${opened.code}/poll?after=0&epoch=${first.epoch}`, auth);
+    const resA = await pollA;
+    assert.equal(resA.status, 200);
+    await new Promise((r) => setTimeout(r, 60));
+    const t0 = Date.now();
+    const phone = new rk.VirtualPhone("Zoe", relay.origin, () => opened.code, 1);
+    await phone.join();
+    const resB = await pollB;
+    const elapsed = Date.now() - t0;
+    phone.drop();
+    assert.equal(resB.status, 200);
+    assert.ok(resB.json.events.some((e) => e.t === "join" && e.name === "Zoe"), JSON.stringify(resB.json));
+    assert.ok(elapsed < 1500, `pollB should wake immediately on join, took ${elapsed}ms`);
+  } finally {
+    await relay.stop();
+  }
+});
+
+await test("party-test: fails when layout problems are detected and rejects non-http or credentialed --relay", async () => {
+  for (const badRelay of ["https://127.0.0.1:8787", "http://user:pass@127.0.0.1:8787"]) {
+    const r = await rk.runPartyTest({ projectDir: PARTY, script: { clients: ["A"], steps: [{ do: "join" }] }, relay: badRelay, outDir: path.join(tmp, "bad-relay") });
+    assert.equal(r.ok, false, badRelay);
+    assert.match(r.error, /http:\/\/ server on this computer/, badRelay);
+  }
+  const dir = path.join(tmp, "party-layout-fail");
+  fs.cpSync(PARTY, dir, { recursive: true, filter: (f) => !/[\\/](dist|node_modules)$/.test(f) });
+  const xmlPath = path.join(dir, "components", "MainScene.xml");
+  fs.writeFileSync(
+    xmlPath,
+    fs.readFileSync(xmlPath, "utf8").replace("</children>", '<Label id="oob" text="OUTSIDE SAFE AREA" translation="[0, 0]" width="400" height="40" /></children>')
+  );
+  const r = await rk.runPartyTest({
+    projectDir: dir,
+    outDir: path.join(tmp, "party-layout-out"),
+    script: { clients: ["Ann"], relayHosts: ["party.example"], steps: [{ do: "wait-tv", text: "OUTSIDE SAFE AREA" }, { do: "frame", name: "oob" }] },
+  });
+  assert.ok(r.layout.length > 0, "expected layout problems");
+  assert.equal(r.ok, false, "party-test must fail on layout problems");
+  assert.match(r.error, /Layout problems:/);
+});
+
+await test("wsServer, ByteArray and TrueTypeFont: RFC 6455 & bounds hardening", async () => {
+  const { ByteArray, int } = require("../dist/brsNative.js");
+  const { TrueTypeFont } = require("../dist/font.js");
+  const ba = new ByteArray();
+  assert.throws(() => ba.set(int(70 * 1024 * 1024), int(1)), /limited to 64 MB/);
+  ba.set(int(-1), int(1));
+  assert.equal(ba.bytes.length, 0);
+
+  // Truncated head table throws clear error instead of RangeError
+  const fakeTtf = Buffer.alloc(12 + 16 + 10);
+  fakeTtf.write("\x00\x01\x00\x00", 0, "latin1");
+  fakeTtf.writeUInt16BE(1, 4);
+  fakeTtf.write("head", 12, "latin1");
+  fakeTtf.writeUInt32BE(28, 20);
+  fakeTtf.writeUInt32BE(10, 24);
+  assert.throws(() => new TrueTypeFont(fakeTtf), /table is truncated/);
+
+  await assert.rejects(dialWebSocket("http://127.0.0.1:1/ws"), /Only ws:\/\//);
+  await assert.rejects(dialWebSocket("wss://127.0.0.1:1/ws"), /Only ws:\/\//);
+
+  await lab(async (origin) => {
+    // Non-base64 24-char Sec-WebSocket-Key rejected with 400
+    await assert.rejects(
+      new Promise((ok, no) =>
+        http
+          .get(`${origin}/x`, { headers: { connection: "Upgrade", upgrade: "websocket", "sec-websocket-key": "!!!!!!!!!!!!!!!!!!!!!!!!", "sec-websocket-version": "13" } }, (r) =>
+            r.statusCode === 400 ? no(new Error("400")) : ok()
+          )
+          .on("error", no)
+      ),
+      /400/
+    );
+    // Reserved control opcode 0x8b and 1-byte close frame rejected with 1002
+    for (const bytes of [[0x8b, 0x80, 1, 2, 3, 4], [0x88, 0x81, 0, 0, 0, 0, 0x03]]) {
+      const ws = await dialWebSocket(origin.replace("http", "ws"));
+      const closed = new Promise((ok) => (ws.handlers.closed = ok));
+      ws.socket.write(Buffer.from(bytes));
+      assert.equal(await closed, 1002, JSON.stringify(bytes));
+    }
+    // Close reason >123 bytes is safely truncated to valid RFC 6455 control frame (<=125B)
+    const ws = await dialWebSocket(origin.replace("http", "ws"));
+    const closed = new Promise((ok) => (ws.handlers.closed = ok));
+    ws.close(1000, "r".repeat(250));
+    assert.equal(await closed, 1000);
+  });
+});
+
 await Promise.all(Array.from({ length: 4 }, async () => { for (let next; (next = queue.shift()); ) await runOne(...next); }));
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`\nSummary: ${passed}/${passed + failures.length} live tests passed`);

@@ -105,7 +105,7 @@ end sub
 ' ---- pairing
 
 sub castPair(address as string, code as string, label as string)
-    if address = ""
+    if address = "" or Instr(1, address, "/") > 0 or Instr(1, address, "?") > 0 or Instr(1, address, "#") > 0 or Instr(1, address, "@") > 0 or Instr(1, address, " ") > 0 or Instr(1, address, Chr(9)) > 0 or Instr(1, address, Chr(13)) > 0 or Instr(1, address, Chr(10)) > 0
         castFail("address", "Choose a computer first.")
         return
     end if
@@ -122,12 +122,18 @@ function castNoAnswer() as string
     return "No answer from " + m.host.name + ". Are the TV and the computer in the same network? A firewall on the computer may also block it."
 end function
 
+function castSafePath(p as string) as boolean
+    if Left(p, 3) <> "/s/" then return false
+    if Instr(1, p, "..") > 0 or Instr(1, p, "@") > 0 or Instr(1, p, " ") > 0 or Instr(1, p, Chr(9)) > 0 or Instr(1, p, Chr(13)) > 0 or Instr(1, p, Chr(10)) > 0 then return false
+    return true
+end function
+
 sub castAnswer(r as dynamic)
     if r = invalid or m.phase <> "pair" then return
     if r.ok
         control = rkText(r.json.control, 200)
         stream = rkText(r.json.stream, 200)
-        if rkNumber(r.json.v, 0) <> 1 or Left(control, 3) <> "/s/" or Left(stream, 3) <> "/s/"
+        if rkNumber(r.json.v, 0) <> 1 or not castSafePath(control) or not castSafePath(stream)
             castFail("version", "This channel and the program on the computer do not fit together. Update both.")
             return
         end if

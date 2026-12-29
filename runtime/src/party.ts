@@ -104,7 +104,8 @@ export class VirtualPhone {
     // Nothing from before counts: what a test sees next has to come from the relay again.
     this.id = 0;
     this.view = null;
-    const ws = await dialWebSocket(`${this.origin}/ws/${this.code()}/pad`, { origin: this.origin });
+    const wsOrigin = this.origin.replace(/^http:/i, "ws:");
+    const ws = await dialWebSocket(`${wsOrigin}/ws/${this.code()}/pad`, { origin: this.origin });
     this.ws = ws;
     ws.handlers = {
       text: (t) => {
@@ -282,7 +283,12 @@ export async function runPartyTest(o: PartyOptions): Promise<PartyResult> {
   try {
     script = validatePartyScript(o.script ?? (o.scriptPath ? JSON.parse(readTextFileCapped(path.resolve(o.scriptPath), 2 * 1024 * 1024)) : undefined));
     assertSafeOutputPath(path.join(outDir, "x.png"), projectDir);
-    if (o.relay && !isLoopback(new URL(o.relay).hostname)) throw new Error("--relay must be a server on this computer, such as http://127.0.0.1:8787");
+    if (o.relay) {
+      const relayUrl = new URL(o.relay);
+      if (relayUrl.protocol !== "http:" || !isLoopback(relayUrl.hostname) || relayUrl.username || relayUrl.password) {
+        throw new Error("--relay must be an http:// server on this computer, such as http://127.0.0.1:8787");
+      }
+    }
   } catch (e) {
     return fail(`Invalid party script: ${(e as Error).message}`);
   }
@@ -314,6 +320,7 @@ export async function runPartyTest(o: PartyOptions): Promise<PartyResult> {
     const capture = async (name: string, caption: string) => {
       const f = await live.frame();
       const file = path.join(outDir, sanitizeFrameFileName(name, `frame-${shots.length + 1}`));
+      assertSafeOutputPath(file, projectDir);
       fs.writeFileSync(file, f.png);
       result.frames.push(file);
       shots.push({ png: f.png, caption });
@@ -449,9 +456,10 @@ export async function runPartyTest(o: PartyOptions): Promise<PartyResult> {
     if (!live.ended) result.tvText = (await live.texts()).map((t) => t.text);
     result.problems = [...new Set(live.problems())];
     const bad = result.steps.find((s) => !s.ok);
-    result.ok = !bad && result.problems.length === 0;
+    result.ok = !bad && result.problems.length === 0 && result.layout.length === 0;
     if (bad) result.error = `Step #${bad.index} (${bad.do}): ${bad.detail}`;
     else if (result.problems.length) result.error = `The channel reported problems: ${result.problems[0]}`;
+    else if (result.layout.length) result.error = `Layout problems: ${result.layout[0]}`;
   } catch (e) {
     result.error = (e as Error).message;
   } finally {
@@ -462,6 +470,7 @@ export async function runPartyTest(o: PartyOptions): Promise<PartyResult> {
   contactSheet(shots, `${path.basename(projectDir)}: party test, ${script.clients.length} phones`).forEach((png, i) => {
     if (!shots.length) return;
     const file = path.join(outDir, `contact-sheet${i ? `-${i + 1}` : ""}.png`);
+    assertSafeOutputPath(file, projectDir);
     fs.writeFileSync(file, png);
     result.sheets.push(file);
   });

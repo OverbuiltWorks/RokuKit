@@ -444,7 +444,11 @@ export async function startMcpServer(): Promise<void> {
       try {
         await handleRequest(req);
       } catch (err) {
-        sendError(null, -32603, `Internal error: ${err instanceof Error ? err.message : String(err)}`);
+        const msg = redactSecrets(err instanceof Error ? err.message : String(err), [
+          process.env.ROKUKIT_DEV_PASSWORD,
+          process.env.ROKUKIT_SIGNING_PASSWORD,
+        ]);
+        sendError(null, -32603, `Internal error: ${msg}`);
       }
     });
   };

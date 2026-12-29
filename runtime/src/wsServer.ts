@@ -48,9 +48,11 @@ export class WsConnection {
   }
   close(code = 1000, why = ""): void {
     if (this.over) return;
-    const b = Buffer.alloc(2 + Buffer.byteLength(why));
+    let reason = why;
+    while (Buffer.byteLength(reason, "utf8") > 123) reason = reason.slice(0, -1);
+    const b = Buffer.alloc(2 + Buffer.byteLength(reason, "utf8"));
     b.writeUInt16BE(code, 0);
-    b.write(why, 2);
+    b.write(reason, 2, "utf8");
     this.frame(8, b);
     this.finish(code);
     this.socket.end();
@@ -111,7 +113,7 @@ export class WsConnection {
       }
       const masked = (b & 128) !== 0;
       if ((a & 0x70) !== 0 || masked === this.client || ((a & 8) !== 0 && n > 125)) return this.close(1002, "protocol error");
-      if (n > this.maxMessage) return this.close(1009, "too big");
+      if (n > this.maxMessage || ((a & 8) === 0 && this.partsSize + n > this.maxMessage)) return this.close(1009, "too big");
       const body = at + (masked ? 4 : 0);
       if (this.inbox.length < body + n) return;
       const data = Buffer.from(this.inbox.subarray(body, body + n));
@@ -123,9 +125,10 @@ export class WsConnection {
 
   private got(what: number, last: boolean, data: Buffer): void {
     if (what >= 8) {
-      if (!last || data.length > 125) return this.close(1002, "protocol error");
+      if (!last || data.length > 125 || (what !== 8 && what !== 9 && what !== 10)) return this.close(1002, "protocol error");
       if (what === 9) this.frame(10, data);
       if (what === 8) {
+        if (data.length === 1) return this.close(1002, "protocol error");
         const code = data.length >= 2 ? data.readUInt16BE(0) : 1005;
         this.frame(8, data);
         this.finish(code);
@@ -152,7 +155,13 @@ export class WsConnection {
 /** Answers an upgrade request. Null (and the socket closed) when it is not a proper one. */
 export function acceptWebSocket(req: http.IncomingMessage, socket: Duplex, head: Buffer, maxMessage = MAX_WS_MESSAGE): WsConnection | null {
   const key = req.headers["sec-websocket-key"];
-  if (req.headers.upgrade?.toLowerCase() !== "websocket" || typeof key !== "string" || Buffer.from(key, "base64").length !== 16 || req.headers["sec-websocket-version"] !== "13") {
+  if (
+    req.headers.upgrade?.toLowerCase() !== "websocket" ||
+    typeof key !== "string" ||
+    !/^[A-Za-z0-9+/]{22}==$/.test(key) ||
+    Buffer.from(key, "base64").length !== 16 ||
+    req.headers["sec-websocket-version"] !== "13"
+  ) {
     socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     return null;
   }
@@ -165,7 +174,16 @@ export function acceptWebSocket(req: http.IncomingMessage, socket: Duplex, head:
 
 /** Connects as a client, for virtual phones. */
 export function dialWebSocket(url: string, headers: Record<string, string> = {}, timeoutMs = 8000): Promise<WsConnection> {
-  const u = new URL(url.replace(/^ws/, "http"));
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return Promise.reject(new Error("Invalid WebSocket URL"));
+  }
+  if (u.protocol !== "ws:") {
+    return Promise.reject(new Error(`Only ws:// WebSockets are supported, not '${u.protocol}'`));
+  }
+  u.protocol = "http:";
   const key = crypto.randomBytes(16).toString("base64");
   return new Promise((ok, no) => {
     const req = http.request(u, { headers: { ...headers, connection: "Upgrade", upgrade: "websocket", "sec-websocket-version": "13", "sec-websocket-key": key }, timeout: timeoutMs });

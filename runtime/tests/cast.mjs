@@ -734,6 +734,162 @@ await test("Start and stop: tokens and code end, the port is free again, a new r
   await b.stop();
 });
 
+await test("Start/stop races: concurrent stop during UDP bind leaks nothing; rapid restart keeps new sockets alive", async () => {
+  const udpPort = await freeUdpPort();
+  const tcpPort = await freePort();
+  const raced = new RokuCastBridge({ address: HERE, port: tcpPort, discoveryPort: udpPort });
+  const starting = raced.start();
+  await raced.stop();
+  await starting;
+  assert.equal(raced.port, 0);
+  assert.equal(raced.code, "");
+  assert.equal(raced.stats().discovery, "off");
+  assert.equal(raced.udp, null);
+  assert.equal(raced.timers.length, 0);
+
+  // Rapid stop + start (<200ms) must not let the previous stop's cleanup timer kill a new TV's socket.
+  const b = await bridge();
+  const p1 = (await pair(b)).json();
+  const c1 = await control(b, p1.control);
+  await c1.next("status");
+  await b.stop();
+  await b.start();
+  const p2 = (await pair(b)).json();
+  const c2 = await control(b, p2.control);
+  await c2.next("status");
+  await sleep(300);
+  assert.equal(c2.closed, false, "new connection must survive past 200ms after previous stop");
+  assert.equal(b.connected, true);
+  c2.socket.destroy();
+  await b.stop();
+});
+
+await test("Session tokens: clean TV exit revokes token immediately; lost TV expires after sessionTimeoutMs", async () => {
+  const events = [];
+  const b = await bridge({ sessionTimeoutMs: 140, onDisconnect: (why) => events.push(why) });
+  feed(b, { seconds: 4 });
+  const p1 = (await pair(b)).json();
+  const c1 = await control(b, p1.control);
+  await c1.next("status");
+  assert.equal((await ask(b, "GET", p1.stream)).status, 200);
+  // Clean WebSocket close (1000), as when the TV user presses Back
+  c1.frame(8, Buffer.from([0x03, 0xe8]));
+  await until(() => events.includes("closed"), 2000, "clean close noticed");
+  assert.equal((await ask(b, "GET", p1.stream)).status, 404, "token revoked immediately on clean exit");
+  assert.equal((await control(b, p1.control)).status, "404", "control rejected after clean exit");
+
+  // Abrupt TCP drop (1006): stays valid briefly for reconnect, then expires after sessionTimeoutMs
+  const p2 = (await pair(b)).json();
+  const c2 = await control(b, p2.control);
+  await c2.next("status");
+  c2.socket.destroy();
+  await until(() => events.includes("lost"), 2000, "abrupt drop noticed");
+  assert.equal((await ask(b, "GET", p2.stream)).status, 200, "token still valid immediately after transient drop");
+  await sleep(200);
+  assert.equal((await ask(b, "GET", p2.stream)).status, 404, "token expired after sessionTimeoutMs");
+  assert.equal((await control(b, p2.control)).status, "404", "control rejected after sessionTimeoutMs");
+  await b.stop();
+});
+
+await test("CLI rokukit cast: dist/cli.js propagates non-zero exit code on invalid flags", () => {
+  const r = spawnSync(process.execPath, [path.join(RUNTIME, "dist", "cli.js"), "cast", "--nonsense"], { encoding: "utf8", timeout: 60000, windowsHide: true });
+  assert.equal(r.status, 2, `expected exit 2, got ${r.status}: ${r.stderr}`);
+  assert.match(r.stderr, /Unknown option: --nonsense/);
+});
+
+await test("FlvReader: validates header bounds and enforces 16 MB buffer limit", () => {
+  const { FlvReader } = cast;
+  const sink = { pushVideo() {}, pushAudio() {} };
+  const badSmall = new FlvReader(sink, () => 0, () => {});
+  const hdrSmall = Buffer.from([0x46, 0x4c, 0x56, 1, 5, 0, 0, 0, 4, 0, 0, 0, 0]);
+  assert.throws(() => badSmall.take(hdrSmall), /Invalid FLV header size/);
+
+  const badHuge = new FlvReader(sink, () => 0, () => {});
+  const hdrHuge = Buffer.from([0x46, 0x4c, 0x56, 1, 5, 0, 1, 0, 1, 0, 0, 0, 0]);
+  assert.throws(() => badHuge.take(hdrHuge), /Invalid FLV header size/);
+
+  // Extended 20-byte header split across two chunks must wait safely instead of slicing past buffer
+  const ext = new FlvReader(sink, () => 0, () => {});
+  const part1 = Buffer.from([0x46, 0x4c, 0x56, 1, 5, 0, 0, 0, 20, 0, 0, 0, 0]);
+  ext.take(part1);
+  ext.take(Buffer.alloc(11));
+
+  // Oversized buffer rejected
+  const big = new FlvReader(sink, () => 0, () => {});
+  assert.throws(() => big.take(Buffer.alloc(17 * 1024 * 1024)), /exceeded 16 MB/);
+});
+
+await test("FfmpegSource: stop() during start() aborts probes cleanly; detects legacy -fps_mode errors", async () => {
+  assert.equal(cast.needsLegacyVsync("Unrecognized option 'fps_mode'.\n"), true);
+  assert.equal(cast.needsLegacyVsync("Option fps_mode not found"), true);
+  assert.equal(cast.needsLegacyVsync("Invalid data found when processing input"), false);
+
+  if (process.platform !== "win32") {
+    const pidFile = path.join(TMP, "slow-probe.pid");
+    const slowFake = path.join(TMP, "fake-slow-ffmpeg");
+    fs.writeFileSync(
+      slowFake,
+      `#!${process.execPath}\nconst fs = require("fs");\nfs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetTimeout(() => {}, 15000);\n`,
+      { mode: 0o755 }
+    );
+    const slow = new FfmpegSource({ pushVideo() {}, pushAudio() {} }, { source: "test", ffmpeg: slowFake });
+    const t0 = Date.now();
+    const startPromise = slow.start();
+    await until(() => fs.existsSync(pidFile), 3000, "probe spawned");
+    const probePid = Number(fs.readFileSync(pidFile, "utf8"));
+    await slow.stop();
+    const res = await startPromise;
+    assert.equal(res.ok, false);
+    assert.ok(Date.now() - t0 < 3000, "stop() aborts start() promptly");
+    await until(() => {
+      try { process.kill(probePid, 0); return false; } catch { return true; }
+    }, 2000, "probe process killed");
+
+    // Older ffmpeg (<5.1) rejecting -fps_mode falls back to -vsync cfr and launches with -vsync cfr
+    const launchArgsFile = path.join(TMP, "legacy-launch-args.json");
+    const legacyFake = path.join(TMP, "fake-legacy-ffmpeg");
+    fs.writeFileSync(
+      legacyFake,
+      `#!${process.execPath}
+const fs = require("fs");
+const args = process.argv.slice(2);
+if (args.includes("-version")) {
+  process.stdout.write("ffmpeg version 4.4.2\\n");
+  process.exit(0);
+}
+if (args.includes("-fps_mode")) {
+  process.stderr.write("Unrecognized option 'fps_mode'.\\n");
+  process.exit(1);
+}
+if (args.includes("null")) {
+  process.exit(args.includes("-vsync") ? 0 : 1);
+}
+fs.writeFileSync(${JSON.stringify(launchArgsFile)}, JSON.stringify(args));
+setTimeout(() => {}, 10000);
+`,
+      { mode: 0o755 }
+    );
+    const legacy = new FfmpegSource({ pushVideo() {}, pushAudio() {} }, { source: "raw", width: 320, height: 180, ffmpeg: legacyFake });
+    const legacyRes = await legacy.start();
+    assert.equal(legacyRes.ok, true, legacyRes.ok ? "" : legacyRes.message);
+    await until(() => fs.existsSync(launchArgsFile), 3000, "launch args written");
+    const launchArgs = JSON.parse(fs.readFileSync(launchArgsFile, "utf8"));
+    assert.ok(launchArgs.includes("-vsync") && !launchArgs.includes("-fps_mode"), JSON.stringify(launchArgs));
+    await legacy.stop();
+  } else if (ffmpeg) {
+    // On Windows with real ffmpeg: aborting during hardware+software probing must stop promptly and leave zero child handles.
+    const s = new FfmpegSource({ pushVideo() {}, pushAudio() {} }, { source: "test", hardware: true });
+    const startPromise = s.start();
+    await sleep(25);
+    await s.stop();
+    const res = await startPromise;
+    assert.equal(res.ok, false);
+    assert.equal(s.state, "stopped");
+    assert.equal(s.child, null);
+    assert.equal(s.probeChild, null);
+  }
+});
+
 await test("Bundling: only Node built-ins and four files, and nothing happens on import", () => {
   const seen = new Set();
   const walk = (file) => {

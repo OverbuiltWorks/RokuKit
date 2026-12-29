@@ -7,6 +7,14 @@ namespace RokuKit.Tests;
 public sealed class McpFramingTests
 {
     [Fact]
+    public void ExposedToolsIncludesPartyTestAndCoreTools()
+    {
+        Assert.Contains("party_test", McpFraming.ExposedTools);
+        Assert.Contains("run_channel_script", McpFraming.ExposedTools);
+        Assert.Equal(9, McpFraming.ExposedTools.Length);
+    }
+
+    [Fact]
     public void BuildsValidClientConfigJson()
     {
         var json = McpFraming.BuildClientConfigJson(@"C:\Tools\RokuKit\runtime\dist\cli.js");

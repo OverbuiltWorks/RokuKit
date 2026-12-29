@@ -256,8 +256,7 @@ async function main(): Promise<void> {
   }
 
   if (command === "cast") {
-    await runCastCli(rawArgs.slice(1));
-    return;
+    process.exit(await runCastCli(rawArgs.slice(1)));
   }
 
   if (command === "device") {

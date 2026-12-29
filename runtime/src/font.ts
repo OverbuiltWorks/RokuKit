@@ -58,12 +58,12 @@ export class TrueTypeFont {
       if (off + len > buf.length) throw new Error("Font table lies outside the file");
       this.tables.set(buf.toString("latin1", at, at + 4), { off, len });
     }
-    const head = this.need("head").off;
+    const head = this.need("head", 54).off;
     this.unitsPerEm = buf.readUInt16BE(head + 18) || 1000;
     const macStyle = buf.readUInt16BE(head + 44);
     this.longLoca = buf.readInt16BE(head + 50) === 1;
-    this.glyphCount = buf.readUInt16BE(this.need("maxp").off + 4);
-    const hhea = this.need("hhea").off;
+    this.glyphCount = buf.readUInt16BE(this.need("maxp", 6).off + 4);
+    const hhea = this.need("hhea", 36).off;
     this.ascender = buf.readInt16BE(hhea + 4);
     this.descender = buf.readInt16BE(hhea + 6);
     this.lineGap = buf.readInt16BE(hhea + 8);
@@ -85,22 +85,25 @@ export class TrueTypeFont {
     return new TrueTypeFont(fs.readFileSync(file));
   }
 
-  private need(tag: string): { off: number; len: number } {
+  private need(tag: string, minLen = 0): { off: number; len: number } {
     const t = this.tables.get(tag);
     if (!t) throw new Error(`Font has no '${tag}' table`);
+    if (t.len < minLen || t.off + t.len > this.buf.length) throw new Error(`Font '${tag}' table is truncated`);
     return t;
   }
 
   private readCmap(): void {
-    const { off } = this.need("cmap");
+    const { off, len } = this.need("cmap", 4);
     const b = this.buf;
     const n = b.readUInt16BE(off + 2);
     let best = -1;
     let bestScore = -1;
     for (let i = 0; i < n; i++) {
+      if (4 + (i + 1) * 8 > len) break;
       const pid = b.readUInt16BE(off + 4 + i * 8);
       const eid = b.readUInt16BE(off + 6 + i * 8);
       const at = off + b.readUInt32BE(off + 8 + i * 8);
+      if (at + 2 > b.length) continue;
       const format = b.readUInt16BE(at);
       const score = format === 12 ? 3 : format === 4 && (pid === 0 || (pid === 3 && eid === 1)) ? 2 : -1;
       if (score > bestScore) {
@@ -110,8 +113,10 @@ export class TrueTypeFont {
     }
     if (best < 0) throw new Error("Font has no Unicode character map");
     if (b.readUInt16BE(best) === 12) {
+      if (best + 16 > b.length) throw new Error("Font 'cmap' format 12 subtable is truncated");
       const groups = Math.min(b.readUInt32BE(best + 12), 20000);
       for (let g = 0; g < groups; g++) {
+        if (best + 16 + (g + 1) * 12 > b.length) break;
         const start = b.readUInt32BE(best + 16 + g * 12);
         const end = b.readUInt32BE(best + 20 + g * 12);
         const first = b.readUInt32BE(best + 24 + g * 12);
@@ -119,11 +124,13 @@ export class TrueTypeFont {
       }
       return;
     }
-    const segs = b.readUInt16BE(best + 6) / 2;
+    if (best + 14 > b.length) throw new Error("Font 'cmap' format 4 subtable is truncated");
+    const segs = Math.floor(b.readUInt16BE(best + 6) / 2);
     const ends = best + 14;
     const starts = ends + segs * 2 + 2;
     const deltas = starts + segs * 2;
     const ranges = deltas + segs * 2;
+    if (ranges + segs * 2 > b.length) throw new Error("Font 'cmap' format 4 segments are truncated");
     for (let s = 0; s < segs; s++) {
       const end = b.readUInt16BE(ends + s * 2);
       const start = b.readUInt16BE(starts + s * 2);
@@ -159,13 +166,13 @@ export class TrueTypeFont {
   private readNames(): { family: string; style: string } {
     const t = this.tables.get("name");
     const out: Record<number, string> = {};
-    if (t) {
+    if (t && t.len >= 6) {
       const b = this.buf;
       const count = b.readUInt16BE(t.off + 2);
       const strings = t.off + b.readUInt16BE(t.off + 4);
       for (let i = 0; i < count; i++) {
         const at = t.off + 6 + i * 12;
-        if (at + 12 > b.length) break;
+        if (at + 12 > t.off + t.len) break;
         const platform = b.readUInt16BE(at);
         const id = b.readUInt16BE(at + 6);
         const len = b.readUInt16BE(at + 8);
@@ -201,32 +208,45 @@ export class TrueTypeFont {
   private outline(glyph: number, depth = 0): Point[][] {
     if (glyph >= this.glyphCount || depth > MAX_COMPOSITE_DEPTH) return [];
     const b = this.buf;
-    const loca = this.need("loca").off;
+    const loca = this.need("loca");
     const glyf = this.need("glyf");
-    const from = this.longLoca ? b.readUInt32BE(loca + glyph * 4) : b.readUInt16BE(loca + glyph * 2) * 2;
-    const to = this.longLoca ? b.readUInt32BE(loca + glyph * 4 + 4) : b.readUInt16BE(loca + glyph * 2 + 2) * 2;
-    if (to <= from || from + 10 > glyf.len) return [];
+    const locaNeed = this.longLoca ? glyph * 4 + 8 : glyph * 2 + 4;
+    if (locaNeed > loca.len) return [];
+    const from = this.longLoca ? b.readUInt32BE(loca.off + glyph * 4) : b.readUInt16BE(loca.off + glyph * 2) * 2;
+    const to = this.longLoca ? b.readUInt32BE(loca.off + glyph * 4 + 4) : b.readUInt16BE(loca.off + glyph * 2 + 2) * 2;
+    const limit = glyf.off + Math.min(to, glyf.len);
+    if (to <= from || glyf.off + from + 10 > limit) return [];
     let p = glyf.off + from;
     const contours = b.readInt16BE(p);
     p += 10;
-    if (contours < 0) return this.composite(p, depth);
+    if (contours < 0) return this.composite(p, limit, depth);
+    if (p + contours * 2 + 2 > limit) return [];
     const ends: number[] = [];
     for (let i = 0; i < contours; i++, p += 2) ends.push(b.readUInt16BE(p));
     const count = contours ? ends[contours - 1] + 1 : 0;
     if (count > MAX_GLYPH_POINTS) throw new Error("Glyph has too many points");
-    p += 2 + b.readUInt16BE(p);
+    const instrLen = b.readUInt16BE(p);
+    p += 2 + instrLen;
+    if (p > limit) return [];
     const flags: number[] = [];
     while (flags.length < count) {
+      if (p >= limit) return [];
       const f = b[p++];
       flags.push(f);
-      if (f & 8) for (let r = b[p++]; r > 0 && flags.length < count; r--) flags.push(f);
+      if (f & 8) {
+        if (p >= limit) return [];
+        for (let r = b[p++]; r > 0 && flags.length < count; r--) flags.push(f);
+      }
     }
-    const axis = (short: number, same: number): number[] => {
+    const axis = (short: number, same: number): number[] | null => {
       const out: number[] = [];
       let v = 0;
       for (const f of flags) {
-        if (f & short) v += f & same ? b[p++] : -b[p++];
-        else if (!(f & same)) {
+        if (f & short) {
+          if (p >= limit) return null;
+          v += f & same ? b[p++] : -b[p++];
+        } else if (!(f & same)) {
+          if (p + 2 > limit) return null;
           v += b.readInt16BE(p);
           p += 2;
         }
@@ -235,10 +255,12 @@ export class TrueTypeFont {
       return out;
     };
     const xs = axis(2, 16);
-    const ys = axis(4, 32);
+    const ys = xs ? axis(4, 32) : null;
+    if (!xs || !ys) return [];
     const result: Point[][] = [];
     let start = 0;
     for (const end of ends) {
+      if (end >= count) return [];
       const contour: Point[] = [];
       for (let i = start; i <= end; i++) contour.push({ x: xs[i], y: ys[i], on: (flags[i] & 1) !== 0 });
       if (contour.length > 1) result.push(contour);
@@ -247,26 +269,34 @@ export class TrueTypeFont {
     return result;
   }
 
-  private composite(at: number, depth: number): Point[][] {
+  private composite(at: number, limit: number, depth: number): Point[][] {
     const b = this.buf;
     const out: Point[][] = [];
     let p = at;
     let more = true;
     while (more) {
+      if (p + 4 > limit) break;
       const flags = b.readUInt16BE(p);
       const glyph = b.readUInt16BE(p + 2);
       p += 4;
       let dx = 0;
       let dy = 0;
       if (flags & 1) {
+        if (p + 4 > limit) break;
         if (flags & 2) [dx, dy] = [b.readInt16BE(p), b.readInt16BE(p + 2)];
         p += 4;
       } else {
+        if (p + 2 > limit) break;
         if (flags & 2) [dx, dy] = [b.readInt8(p), b.readInt8(p + 1)];
         p += 2;
       }
       let [a, bb, c, d] = [1, 0, 0, 1];
+      let truncated = false;
       const f2 = () => {
+        if (p + 2 > limit) {
+          truncated = true;
+          return 0;
+        }
         const v = b.readInt16BE(p) / 16384;
         p += 2;
         return v;
@@ -281,6 +311,7 @@ export class TrueTypeFont {
         c = f2();
         d = f2();
       }
+      if (truncated) break;
       for (const contour of this.outline(glyph, depth + 1)) {
         out.push(contour.map((q) => ({ x: q.x * a + q.y * c + dx, y: q.x * bb + q.y * d + dy, on: q.on })));
       }

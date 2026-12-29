@@ -23,19 +23,31 @@ export class Unwind extends Error {}
 
 export class MessagePortObject extends Native {
   readonly queue: any[] = [];
+  readonly pollers = new Set<() => any>();
   constructor(private readonly world: World) {
     super("roMessagePort");
     this.define("ifMessagePort", [
       fn("GetMessage", "", () => {
         this.world.breathe();
-        return this.queue.shift() ?? invalid;
+        return this.hasReady() ? this.queue.shift() : invalid;
       }),
-      fn("PeekMessage", "", () => this.queue[0] ?? invalid),
+      fn("PeekMessage", "", () => (this.hasReady() ? this.queue[0] : invalid)),
       fn("WaitMessage", "i", (_, ms) => this.world.waitFor(this, ms)),
     ]);
   }
   push(message: any): void {
     if (this.queue.length < 20000) this.queue.push(message);
+  }
+  hasReady(): boolean {
+    if (this.queue.length > 0) return true;
+    for (const poll of this.pollers) {
+      const msg = poll();
+      if (msg !== null && msg !== undefined) {
+        this.push(msg);
+        return true;
+      }
+    }
+    return false;
   }
 }
 
@@ -200,7 +212,7 @@ export class World {
     const thread = this.thread;
     this.waits.push(port);
     try {
-      this.until(() => port.queue.length > 0, ms > 0 ? ms : Infinity);
+      this.until(() => port.hasReady(), ms > 0 ? ms : Infinity);
     } finally {
       this.waits.pop();
     }
