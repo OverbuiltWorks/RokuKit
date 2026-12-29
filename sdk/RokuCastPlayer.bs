@@ -113,8 +113,10 @@ sub onCastTaskState()
     end if
 end sub
 
-sub onCastEvent()
-    e = m.castTask.event
+' From the message, not from the field: the task may have set the next event before this one is looked at, and "linked" is
+' always followed by "status" at once.
+sub onCastEvent(msg as object)
+    e = msg.getData()
     if e = invalid then return
     if e.kind = "hosts"
         m.top.hosts = e.hosts

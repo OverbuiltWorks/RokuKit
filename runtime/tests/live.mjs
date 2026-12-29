@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import dgram from "node:dgram";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -64,6 +65,9 @@ async function live(dir, opts, use) {
   } finally {
     await tv.stop();
   }
+}
+async function until(ready, ms) {
+  for (const end = Date.now() + ms; Date.now() < end && !(await ready()); ) await new Promise((r) => setTimeout(r, 25));
 }
 const said = (tv) => tv.log.filter((l) => !l.error).map((l) => l.line);
 
@@ -859,9 +863,12 @@ await test("RkRoomHost: splits oversized 413 batches and drops permanent 400 ite
       return;
     }
     if (req.url.startsWith("/api/tv/TEST1/poll")) {
+      // Tells the channel how far the relay got, so that nothing here depends on how fast this computer is.
       setTimeout(() => {
-        if (!res.destroyed) res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ epoch: "e1", events: [] }));
-      }, 150);
+        const step = received.length < 5 ? 0 : !saw400 ? 1 : !received.includes(99) ? 2 : 3;
+        const events = step > Number(new URL(req.url, "http://x").searchParams.get("after")) ? [{ n: step, t: "msg", id: 1, d: { step } }] : [];
+        if (!res.destroyed) res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ epoch: "e1", events }));
+      }, 50);
       return;
     }
     if (req.url === "/api/tv/TEST1/send") {
@@ -894,41 +901,33 @@ await test("RkRoomHost: splits oversized 413 batches and drops permanent 400 ite
     port = CreateObject("roMessagePort")
     room = new RkRoomHost(port, "http://127.0.0.1:${port}", "test")
     room.open()
-    phase = 0
-    phaseAt = 0
-    clock = CreateObject("roTimespan")
-    while clock.TotalMilliseconds() < 4000
+    begun = false
+    while true
         msg = wait(40, port)
         events = room.handle(msg)
         events.Append(room.tick())
         for each e in events
-            if e.kind = "ready" and phase = 0
-                phase = 1
-                phaseAt = clock.TotalMilliseconds()
+            if e.kind = "ready" and not begun
+                begun = true
                 for i = 1 to 5
                     room.send(0, { seq: i })
                 end for
+            else if e.kind = "msg" and e.d.step = 1
+                room.send(0, { bad: true })
+            else if e.kind = "msg" and e.d.step = 2
+                room.send(0, { seq: 99 })
+            else if e.kind = "msg" and e.d.step = 3
+                print "DONE"
+                room.close()
+                return
             end if
         end for
-        if phase = 1 and clock.TotalMilliseconds() - phaseAt >= 900
-            phase = 2
-            phaseAt = clock.TotalMilliseconds()
-            room.send(0, { bad: true })
-        else if phase = 2 and clock.TotalMilliseconds() - phaseAt >= 300
-            phase = 3
-            phaseAt = clock.TotalMilliseconds()
-            room.send(0, { seq: 99 })
-        else if phase = 3 and clock.TotalMilliseconds() - phaseAt >= 500
-            print "DONE"
-            room.close()
-            return
-        end if
     end while
 end sub\n`
   );
   try {
     await live(dir, { net: { allowLocal: true } }, async (tv) => {
-      const end = Date.now() + 6000;
+      const end = Date.now() + 15000;
       while (!tv.ended && Date.now() < end) await tv.advance(50);
       assert.ok(said(tv).includes("DONE"), said(tv).join("\n"));
       assert.ok(saw413 >= 1, "expected initial 5-item batch to hit 413 and split");
@@ -1045,6 +1044,351 @@ await test("wsServer, ByteArray and TrueTypeFont: RFC 6455 & bounds hardening", 
     ws.close(1000, "r".repeat(250));
     assert.equal(await closed, 1000);
   });
+});
+
+/** A channel with nothing but a Main, and the network SDK beside it. */
+function mainOnly(name, body, more = {}) {
+  const dir = path.join(tmp, name);
+  fs.mkdirSync(path.join(dir, "source"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "manifest"), "title=Check\nmajor_version=1\nminor_version=0\nbuild_version=1\nrsg_version=1.3\n");
+  fs.copyFileSync(path.join(REPO, "sdk", "rokukit-net.bs"), path.join(dir, "source", "rokukit-net.bs"));
+  fs.writeFileSync(path.join(dir, "source", "main.bs"), body);
+  for (const [file, text] of Object.entries(more)) {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), text);
+  }
+  return dir;
+}
+const serve = async (srv) => (await new Promise((ok) => srv.listen(0, "127.0.0.1", ok)), srv.address().port);
+
+await test("files: a channel reads its own package and tmp:/, and nothing else of this computer in either direction", async () => {
+  const outside = path.join(tmp, "outside-secret.txt");
+  fs.writeFileSync(outside, "SECRET");
+  const victim = path.join(tmp, "victim.txt");
+  fs.writeFileSync(victim, "untouched");
+  fs.mkdirSync(path.join(tmp, "empty-victim"), { recursive: true });
+  const script = path.join(tmp, "outside-script.brs");
+  fs.writeFileSync(script, 'function Main(x as dynamic)\n  return "RAN"\nend function\n');
+  // From the staged copy up to the root of the drive, then down again, in every way Windows understands.
+  const rel = (file) => path.relative(path.parse(file).root, file);
+  const ways = (file) => ["\\", "/"].flatMap((sep) => ["pkg:/", "pkg:/source/", "PKG:/"].map((start) => start + `..${sep}`.repeat(14) + rel(file).split(path.sep).join(sep)));
+  const lines = (file, call) => ways(file).map((uri) => `  ${call(`"${uri}"`)}`).join("\n");
+  const checks = `
+${lines(outside, (u) => `if ReadAsciiFile(${u}) <> "" then escaped.Push("read " + ${u})`)}
+${lines(outside, (u) => `if CreateObject("roByteArray").ReadFile(${u}) then escaped.Push("bytes " + ${u})`)}
+${lines(outside, (u) => `if CopyFile(${u}, "tmp:/stolen") then escaped.Push("copy " + ${u})`)}
+${lines(victim, (u) => `if WriteAsciiFile(${u}, "changed") then escaped.Push("write " + ${u})`)}
+${lines(victim, (u) => `if DeleteFile(${u}) then escaped.Push("delete " + ${u})`)}
+${lines(victim, (u) => `if MoveFile(${u}, "tmp:/moved") then escaped.Push("move " + ${u})`)}
+${lines(path.join(tmp, "made"), (u) => `if CreateDirectory(${u}) then escaped.Push("mkdir " + ${u})`)}
+${lines(path.join(tmp, "empty-victim"), (u) => `if DeleteDirectory(${u}) then escaped.Push("rmdir " + ${u})`)}
+${lines(tmp, (u) => `if ListDir(${u}).Count() > 0 then escaped.Push("list " + ${u})`)}
+${lines(tmp, (u) => `if MatchFiles(${u}, "*").Count() > 0 then escaped.Push("match " + ${u})`)}
+${lines(script, (u) => `if Run(${u}, "x") <> invalid then escaped.Push("run " + ${u})`)}
+  if WriteAsciiFile("pkg:/data/new.txt", "x") then escaped.Push("the package can be written")
+  if MatchFiles("tmp:/", "*").Count() > 0 then escaped.Push("tmp:/ shows the disk")`;
+  const works = `
+  said = []
+  said.Push(ReadAsciiFile("pkg:/data/a file.txt"))
+  said.Push(ReadAsciiFile("pkg:/source/../data/a file.txt"))
+  said.Push("[" + ReadAsciiFile("pkg:/data/missing.txt") + "]")
+  said.Push(WriteAsciiFile("tmp:/x/none.txt", "1").ToStr())
+  said.Push(WriteAsciiFile("tmp:/one.txt", "tmp works").ToStr())
+  said.Push(CopyFile("tmp:/one.txt", "tmp:/two.txt").ToStr())
+  said.Push(MoveFile("tmp:/one.txt", "tmp:/three.dat").ToStr())
+  said.Push(ReadAsciiFile("tmp:/three.dat") + ReadAsciiFile("tmp:/one.txt"))
+  said.Push(MatchFiles("tmp:/", "*.txt").Count().ToStr() + MatchFiles("tmp:/", "t[wx]o.???").Count().ToStr() + MatchFiles("pkg:/data", "A*.TXT").Count().ToStr())
+  said.Push(DeleteFile("tmp:/two.txt").ToStr() + ListDir("tmp:/").Count().ToStr())`;
+  const want = ["inside", "inside", "[]", "false", "true", "true", "true", "tmp works", "111", "true1"];
+  const dir = mainOnly("files-live", `sub Main()\n  escaped = []${checks}${works}\n  for each s in said\n    print s\n  end for\n  print "ESCAPED " + FormatJson(escaped)\nend sub\n`, { "data/a file.txt": "inside" });
+  await live(dir, {}, async (tv) => {
+    const out = await toEnd(tv);
+    assert.equal(tv.ended.error, null);
+    assert.deepEqual(out, [...want, "ESCAPED []"]);
+  });
+  // Unit tests run in another worker.
+  fs.mkdirSync(path.join(dir, "tests"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "tests", "files.test.bs"), `sub TestFiles()\n  escaped = []${checks}\n  assertEqual(FormatJson(escaped), "[]")\n  assertEqual(ReadAsciiFile("pkg:/data/a file.txt"), "inside")\nend sub\n`);
+  const r = await rk.runUnitTests(dir);
+  assert.ok(r.ok, JSON.stringify(r).slice(0, 600));
+  assert.equal(fs.readFileSync(victim, "utf8"), "untouched");
+  assert.ok(fs.existsSync(path.join(tmp, "empty-victim")) && !fs.existsSync(path.join(tmp, "made")));
+});
+
+await test("Run(): the other script gets its own arguments, and the channel goes on with its own files", async () => {
+  const dir = mainOnly(
+    "run-script",
+    `sub Main(args as dynamic)
+  WriteAsciiFile("tmp:/mine.txt", "still here")
+  print "ran " + Run("pkg:/data/other.brs", "seven")
+  b = CreateObject("roByteArray")
+  print b.ReadFile("tmp:/mine.txt").ToStr() + " " + b.ToAsciiString() + " " + args.contentId
+end sub\n`,
+    { "data/other.brs": 'function Main(word as dynamic) as dynamic\n  return type(word) + " " + word\nend function\n' }
+  );
+  await live(dir, { launch: { contentId: "abc" } }, async (tv) => assert.deepEqual(await toEnd(tv), ["ran String seven", "true still here abc"]));
+});
+
+await test("programs: only PATH decides which ffmpeg runs, never the folder RokuKit is started in", async () => {
+  const { findOnPath } = require("../dist/security.js");
+  const name = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
+  const planted = path.join(tmp, "planted");
+  const good = path.join(tmp, "good-bin");
+  for (const d of [planted, good]) {
+    fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(d, name), "", { mode: 0o755 });
+  }
+  // Notes what would have been started instead of starting it.
+  const code = `const cp = require("child_process"); const tried = []; const real = cp.spawn;
+    cp.spawn = (file) => { tried.push(file); return real(process.execPath, ["-e", ""]); };
+    require(process.argv[1]).FfmpegSource.find().then(() => console.log(JSON.stringify(tried)));`;
+  const ask = (PATH) =>
+    new Promise((ok) => {
+      const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(path|nodefaultcurrentdirectoryinexepath|ffmpeg_path)$/i.test(k)));
+      const c = spawn(process.execPath, ["-e", code, path.join(HERE, "..", "dist", "cast.js")], { cwd: planted, env: { ...env, PATH } });
+      let out = "";
+      c.stdout.on("data", (d) => (out += d));
+      c.on("close", () => ok(JSON.parse(out || "null")));
+    });
+  assert.deepEqual(await ask(["", ".", `.${path.sep}`].join(path.delimiter)), [], "relative entries and the current folder do not count");
+  assert.deepEqual(await ask(good), [path.join(good, name)]);
+  assert.equal(findOnPath("no-such-program-anywhere"), null);
+});
+
+await test("network: a caller's first words are kept until it is accepted; a broken connection ends at once; no 101 and no deaf peer hangs", async () => {
+  // The channel listens. Whoever calls talks before Accept().
+  const free = net.createServer();
+  const port = await serve(free);
+  await new Promise((ok) => free.close(ok));
+  const listener = mainOnly(
+    "accept-late",
+    `sub Main()
+  port = CreateObject("roMessagePort")
+  s = CreateObject("roStreamSocket")
+  s.SetMessagePort(port)
+  a = CreateObject("roSocketAddress")
+  a.SetAddress("0.0.0.0:${port}")
+  s.SetAddress(a)
+  s.NotifyReadable(true)
+  s.Listen(4)
+  print "listening"
+  wait(5000, port)
+  sleep(400)
+  c = s.Accept()
+  print "got " + c.ReceiveStr(100)
+end sub\n`
+  );
+  await live(listener, { net: { allowLocal: true } }, async (tv) => {
+    await until(() => said(tv).includes("listening"), 3000);
+    await new Promise((r) => setTimeout(r, 200));
+    const c = net.connect(port, "127.0.0.1", () => c.write("early words"));
+    c.on("error", () => {});
+    assert.deepEqual(await toEnd(tv), ["listening", "got early words"]);
+    c.destroy();
+  });
+
+  // Reset in the middle of a WebSocket: closed at once, long before the ping would fail.
+  const rst = http.createServer();
+  const crypto = require("node:crypto");
+  rst.on("upgrade", (q, s) => {
+    s.on("error", () => {});
+    const accept = crypto.createHash("sha1").update(q.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+    s.write(`HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    setTimeout(() => s.resetAndDestroy(), 300);
+  });
+  const rstPort = await serve(rst);
+  await live(FIX("net-channel"), { launch: { mode: "ws", url: `ws://127.0.0.1:${rstPort}/` }, net: { allowLocal: true } }, async (tv) => {
+    const t = Date.now();
+    assert.deepEqual(await toEnd(tv), ["opened true", "ws open", "ws closed 1006 connection lost", "done"]);
+    assert.ok(Date.now() - t < 5000, "not only when the ping fails");
+  });
+  rst.close();
+
+  const events = [];
+  const broker = new rk.NetBroker({ allowLocal: true }, (e) => events.push(e));
+  const odd = http.createServer();
+  odd.on("upgrade", (_q, s) => {
+    s.on("error", () => {});
+    s.write("HTTP/1.1 101 Other\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n");
+  });
+  const oddPort = await serve(odd);
+  broker.handle({ op: "http", id: 1, method: "GET", url: `http://127.0.0.1:${oddPort}/`, headers: { Upgrade: "x", Connection: "Upgrade" } });
+  await until(() => events.some((e) => e.id === 1), 3000);
+  assert.equal(events.find((e) => e.id === 1).status, 101);
+  odd.close();
+
+  const taken = dgram.createSocket("udp4");
+  await new Promise((ok) => taken.bind(0, "127.0.0.1", ok));
+  broker.handle({ op: "udp-bind", id: 2, port: taken.address().port });
+  await until(() => events.some((e) => e.id === 2), 3000);
+  assert.deepEqual([events.find((e) => e.id === 2).k, broker.grams.size], ["fail", 0], "a socket that never opened is not kept");
+  taken.close();
+
+  const deaf = net.createServer((s) => s.pause().on("error", () => {}));
+  const deafPort = await serve(deaf);
+  broker.handle({ op: "tcp-open", id: 3, host: "127.0.0.1", port: deafPort });
+  await until(() => events.some((e) => e.id === 3 && e.k === "open"), 3000);
+  const socket = broker.sockets.get(3);
+  for (let i = 0; i < 20; i++) broker.handle({ op: "tcp-send", id: 3, data: new Uint8Array(1e6) });
+  broker.close();
+  await until(() => socket.destroyed, 5000);
+  assert.ok(socket.destroyed, "a peer that reads nothing does not keep the connection for ever");
+  deaf.close();
+});
+
+await test("WebSocket server: endless empty pieces, unanswered pings and peers that never hang up cost nothing", async () => {
+  const seen = [];
+  const srv = http.createServer();
+  srv.on("upgrade", (q, s, h) => {
+    const ws = acceptWebSocket(q, s, h);
+    if (ws) ws.handlers.text = (t) => seen.push(["text", t]);
+    seen.push(["socket", s, ws]);
+  });
+  const port = await serve(srv);
+  const dial = (key = "dGhlIHNhbXBsZSBub25jZQ==") =>
+    new Promise((ok) => {
+      const s = net.connect({ port, host: "127.0.0.1", allowHalfOpen: true }, () => s.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${key}\r\n\r\n`));
+      s.on("error", () => {});
+      s.once("data", () => ok(s));
+    });
+  const frame = (op, last, b = Buffer.alloc(0)) => Buffer.concat([Buffer.from([(last ? 128 : 0) | op, 128 | b.length, 0, 0, 0, 0]), b]);
+
+  const a = await dial();
+  const [, , wsA] = seen.at(-1);
+  a.write(Buffer.concat([frame(1, false, Buffer.from("so ")), ...Array(50000).fill(frame(0, false)), frame(0, false, Buffer.from("far"))]));
+  await until(() => wsA.partsSize === 6, 5000);
+  assert.ok(wsA.parts.length <= 2, `${wsA.parts.length} pieces are kept`);
+  a.write(frame(0, true));
+  await until(() => seen.some((x) => x[0] === "text"), 3000);
+  assert.deepEqual(seen.find((x) => x[0] === "text"), ["text", "so far"], "and the message is still whole");
+  a.destroy();
+
+  const b = await dial();
+  const [, , wsB] = seen.at(-1);
+  b.pause();
+  const pings = Buffer.concat(Array(20000).fill(frame(9, true, Buffer.alloc(125))));
+  for (let i = 0; i < 12; i++) b.write(pings);
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.ok(wsB.backlog < 1024 * 1024, `${wsB.backlog} bytes of pongs are waiting`);
+  b.destroy();
+
+  const c = await dial();
+  const [, socketC, wsC] = seen.at(-1);
+  wsC.close(1000);
+  const d = await dial("short");
+  const [, socketD, wsD] = seen.at(-1);
+  assert.equal(wsD, null);
+  await until(() => socketC.destroyed && socketD.destroyed, 5000);
+  assert.deepEqual([socketC.destroyed, socketD.destroyed], [true, true], "after a close and after a refusal");
+  c.destroy();
+  d.destroy();
+  await new Promise((ok) => srv.close(ok));
+});
+
+await test("room host: undelivered messages keep their order, and a sign-in page that answers 200 to everything is no relay", async () => {
+  const received = [];
+  const polls = [];
+  let failing = 1;
+  let portal = false;
+  const EPOCH = "a+b/c=";
+  const relay = http.createServer(async (req, res) => {
+    const parts = [];
+    for await (const c of req) parts.push(c);
+    const url = new URL(req.url, "http://x");
+    const say = (status, body, type = "application/json") => !res.destroyed && res.writeHead(status, { "content-type": type }).end(body);
+    if (url.pathname === "/api/tv/room") return say(201, JSON.stringify({ v: 1, code: "TEST1", token: "t".repeat(40), join: "x" }));
+    if (url.pathname.endsWith("/poll")) {
+      polls.push([Date.now(), url.searchParams.get("epoch")]);
+      if (portal) return say(200, "<html>Welcome to our hotel</html>", "text/html");
+      return void setTimeout(() => say(200, JSON.stringify({ epoch: EPOCH, events: [] })), 150);
+    }
+    if (url.pathname.endsWith("/send")) {
+      // The first one takes a while and fails; what is sent meanwhile has to wait behind it.
+      if (failing-- > 0) return void setTimeout(() => say(503, "{}"), 400);
+      received.push(...JSON.parse(Buffer.concat(parts).toString("utf8")).out.map((p) => p.d.seq));
+    }
+    say(200, '{"ok":true}');
+  });
+  const port = await serve(relay);
+  const dir = mainOnly(
+    "room-order",
+    `sub Main()
+  port = CreateObject("roMessagePort")
+  room = new RkRoomHost(port, "http://127.0.0.1:${port}", "test")
+  room.open()
+  clock = CreateObject("roTimespan")
+  n = 0
+  while true
+    msg = wait(40, port)
+    events = room.handle(msg)
+    events.Append(room.tick())
+    for each e in events
+      if e.kind = "ready" and n = 0 then n = 1
+      if e.kind = "offline" or e.kind = "online" then print e.kind
+    end for
+    if n > 0 and n <= 8
+      room.send(0, { seq: n })
+      n = n + 1
+    end if
+  end while
+end sub\n`
+  );
+  try {
+    await live(dir, { net: { allowLocal: true } }, async (tv) => {
+      await until(() => received.length >= 8, 8000);
+      assert.deepEqual(received, [1, 2, 3, 4, 5, 6, 7, 8]);
+      assert.equal(polls.at(-1)[1], EPOCH, "the epoch arrives as the relay gave it");
+      portal = true;
+      const from = polls.length;
+      await new Promise((r) => setTimeout(r, 2500));
+      assert.ok(polls.length - from <= 6, `${polls.length - from} polls in 2.5 seconds`);
+      assert.equal(said(tv).at(-1), "offline");
+      portal = false;
+      await until(() => said(tv).at(-1) === "online", 8000);
+      assert.equal(said(tv).at(-1), "online");
+      assert.deepEqual(tv.problems(), []);
+    });
+  } finally {
+    relay.closeAllConnections();
+    await new Promise((ok) => relay.close(ok));
+  }
+});
+
+await test("PartyRelay: a letter cut in two by the network stays whole; a body that is no object is refused", async () => {
+  const relay = await new rk.PartyRelay().start();
+  const post = (url, pieces, headers = {}) =>
+    new Promise((ok, no) => {
+      const q = http.request(relay.origin + url, { method: "POST", headers }, (res) => {
+        let t = "";
+        res.on("data", (d) => (t += d));
+        res.on("end", () => ok({ status: res.statusCode, json: JSON.parse(t) }));
+      });
+      q.on("error", no);
+      (async () => {
+        for (const p of pieces) {
+          q.write(p);
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        q.end();
+      })();
+    });
+  try {
+    const { json: room } = await post("/api/tv/room", ['{"v":1,"app":"x"}']);
+    const body = Buffer.from(JSON.stringify({ out: [{ id: 0, keep: true, d: { text: "5 € 😀" } }] }));
+    const at = body.indexOf(Buffer.from("€")) + 1;
+    assert.equal((await post(`/api/tv/${room.code}/send`, [body.subarray(0, at), body.subarray(at)], { "x-room-token": room.token })).status, 200);
+    assert.deepEqual(relay.rooms.get(room.code).keptAll, { text: "5 € 😀" });
+    for (const bad of ["null", "7", '"x"']) assert.equal((await post("/api/tv/room", [bad])).status, 400, bad);
+  } finally {
+    await relay.stop();
+  }
+});
+
+await test("run: a size with a fraction, as an MCP client may send it, is rounded", async () => {
+  const r = await rk.runChannelSimulation({ projectDir: HELLO, outDir: path.join(tmp, "fraction"), width: 640.5, height: 360.4, scriptSteps: [{ action: "screenshot", name: "a.png" }] });
+  assert.ok(r.ok, r.error);
+  const png = PNG.sync.read(fs.readFileSync(r.screenshots[0]));
+  assert.deepEqual([png.width, png.height, r.width, r.height], [641, 360, 641, 360]);
 });
 
 await Promise.all(Array.from({ length: 4 }, async () => { for (let next; (next = queue.shift()); ) await runOne(...next); }));

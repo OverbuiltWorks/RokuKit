@@ -1,6 +1,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-var-requires */
 // Bridges the embedded BrightScript interpreter and RokuKit's own native components: value conversion, a short way to
 // declare components, and corrections of interpreter behaviour that differs from a real device.
+import * as fs from "fs";
+import * as path from "path";
+import { isPathInside } from "./security";
 
 export const T: any = require("brs/lib/brsTypes");
 export const Stdlib: any = require("brs/lib/stdlib");
@@ -196,25 +199,108 @@ export class ByteArray extends Native {
 }
 
 const fileVolumes: any = require("brs/lib/stdlib/File");
+/** The folders and the name in a pkg:/ or tmp:/ address. Null for any other address and for one that leads out of the channel. */
+function placeOf(uri: string): { pkg: boolean; parts: string[] } | null {
+  const m = /^(pkg|tmp|cachefs):(.*)$/is.exec(uri);
+  if (!m) return null;
+  const parts: string[] = [];
+  for (const part of m[2].split("/")) {
+    if (part === "" || part === ".") continue;
+    // To Windows a backslash separates folders and a colon names a drive or a stream; in a channel they are neither.
+    if (/[\\:\0]/.test(part)) return null;
+    if (part !== "..") parts.push(part);
+    else if (!parts.pop()) return null;
+  }
+  return { pkg: m[1].toLowerCase() === "pkg", parts };
+}
+/** Where a file of the channel is: pkg:/ in its folder on the disk, tmp:/ in the memory of the interpreter. */
+function locate(interpreter: any, uri: string): { pkg: boolean; volume: any; file: string } | null {
+  const at = placeOf(uri);
+  if (!at) return null;
+  if (!at.pkg) return { pkg: false, volume: interpreter.temporaryVolume, file: `/${at.parts.join("/")}` };
+  const root = path.resolve(interpreter.options.root);
+  const file = path.join(root, ...at.parts);
+  return isPathInside(root, file) ? { pkg: true, volume: fs, file } : null;
+}
+
 /** pkg:/ and tmp:/ files, never anything outside the channel. */
 export function readChannelFile(interpreter: any, uri: string): Uint8Array | null {
   try {
-    if (!/^(pkg|tmp|cachefs):\//i.test(uri)) return null;
-    const volume = fileVolumes.getVolumeByPath(interpreter, uri.replace(/^cachefs:/i, "tmp:"));
-    const data = volume?.readFileSync(fileVolumes.getScopedPath(interpreter, uri.replace(/^cachefs:/i, "tmp:")));
-    return data ? new Uint8Array(data) : null;
+    const at = locate(interpreter, uri);
+    return at ? new Uint8Array(at.volume.readFileSync(at.file)) : null;
   } catch {
     return null;
   }
 }
+/** Only tmp:/ can be written. The package is read-only on a device, and here it would be the disk of this computer. */
 export function writeTempFile(interpreter: any, uri: string, data: Uint8Array): boolean {
+  return changeTemp(interpreter, uri, (volume, file) => volume.writeFileSync(file, Buffer.from(data)));
+}
+function changeTemp(interpreter: any, uri: string, change: (volume: any, file: string) => void): boolean {
   try {
-    if (!/^(tmp|cachefs):\//i.test(uri)) return false;
-    fileVolumes.getVolumeByPath(interpreter, "tmp:/x").writeFileSync(fileVolumes.getScopedPath(interpreter, uri.replace(/^cachefs:/i, "tmp:")), Buffer.from(data));
+    const at = locate(interpreter, uri);
+    if (!at || at.pkg) return false;
+    change(at.volume, at.file);
     return true;
   } catch {
     return false;
   }
+}
+
+/** The pattern of MatchFiles: * and ?, [a-z], [^a-z], and a backslash before a character that means itself. */
+function filePattern(pattern: string): RegExp {
+  const source = pattern.replace(/\\(.)|\[[^\]]+\]|[^A-Za-z0-9_]/gs, (t, plain) => {
+    if (plain !== undefined) return /\w/.test(plain) ? plain : `\\${plain}`;
+    if (t === "*") return ".*";
+    if (t === "?") return ".";
+    return t.length > 2 ? t.replace(/\\/g, "\\\\") : t.charCodeAt(0) < 128 ? `\\${t}` : t;
+  });
+  return new RegExp(`^${source}$`, "is");
+}
+
+/**
+ * The interpreter's own file functions joined pkg:/ addresses to the folder of the channel without looking at them, so
+ * "pkg:/..\\..\\x" read, changed and deleted any file of this computer, and a file that is missing ended the channel.
+ */
+function patchFiles(): void {
+  const list = (it: any, uri: string): string[] => {
+    try {
+      const at = locate(it, uri);
+      return at ? at.volume.readdirSync(at.file).map(String) : [];
+    } catch {
+      return [];
+    }
+  };
+  const copy = (it: any, from: string, to: string): boolean => {
+    const data = readChannelFile(it, from);
+    return !!data && writeTempFile(it, to, data);
+  };
+  const remove = (it: any, uri: string) => changeTemp(it, uri, (volume, file) => volume.unlinkSync(file));
+  const all: Record<string, any> = {
+    ReadAsciiFile: fn("ReadAsciiFile", "s", (it, uri) => Buffer.from(readChannelFile(it, uri) ?? []).toString("utf8")),
+    WriteAsciiFile: fn("WriteAsciiFile", "ss", (it, uri, text) => writeTempFile(it, uri, Buffer.from(text, "utf8"))),
+    ListDir: fn("ListDir", "s", list),
+    MatchFiles: fn("MatchFiles", "ss", (it, uri, pattern) => {
+      try {
+        const wanted = filePattern(pattern);
+        return list(it, uri).filter((name) => wanted.test(name));
+      } catch {
+        return [];
+      }
+    }),
+    CopyFile: fn("CopyFile", "ss", copy),
+    MoveFile: fn("MoveFile", "ss", (it, from, to) => !placeOf(from)?.pkg && copy(it, from, to) && remove(it, from)),
+    DeleteFile: fn("DeleteFile", "s", remove),
+    CreateDirectory: fn("CreateDirectory", "s", (it, uri) => changeTemp(it, uri, (volume, file) => volume.mkdirSync(file))),
+    DeleteDirectory: fn("DeleteDirectory", "s", (it, uri) => changeTemp(it, uri, (volume, file) => volume.rmdirSync(file))),
+    // Run() finds the scripts it is given with these two.
+    getVolumeByPath: (it: any, uri: string) => {
+      const at = locate(it, uri);
+      return at?.pkg ? at.volume : null;
+    },
+    getPath: (uri: string) => `/${placeOf(uri)?.parts.join("/") ?? ""}`,
+  };
+  Object.assign(fileVolumes, all);
 }
 
 function jsonOf(x: any, seen: Set<any>): string {
@@ -240,6 +326,7 @@ export function patchInterpreter(): void {
   if (patched) return;
   patched = true;
   const { Callable, StdlibArgument, ValueKind } = T;
+  patchFiles();
 
   // Quotes, backslashes and line breaks in strings were written unescaped, which made invalid JSON.
   Json.FormatJson = new Callable("FormatJson", {

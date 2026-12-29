@@ -78,6 +78,12 @@ class UrlTransfer extends Native {
       net.ask({ op: "http", id, method: this.method || method, url: this.url, headers: this.headers, body });
       return true;
     };
+    const cancel = (): void => {
+      if (!this.pending) return;
+      net.close(this.pending);
+      net.ask({ op: "http-cancel", id: this.pending });
+      this.pending = 0;
+    };
     const later = (method: string, body: Uint8Array | null, file?: string): boolean =>
       start(method, body, (e) => {
         if (file && e.status === 200) writeTempFile(net.world.interpreter, file, e.body);
@@ -85,10 +91,11 @@ class UrlTransfer extends Native {
       });
     const now = (method: string, body: Uint8Array | null): NetEvent => {
       let got: NetEvent | null = null;
-      start(method, body, (e) => (got = e));
+      if (!start(method, body, (e) => (got = e))) return { id: 0, k: "http", status: -1, reason: "this roUrlTransfer is busy with another request" };
       const thread = net.world.thread;
       net.world.until(() => got !== null, 60000);
       net.world.thread = thread;
+      if (!got) cancel();
       return got ?? ({ id: 0, k: "http", status: -28, reason: "timeout" } as NetEvent);
     };
     const text = (s: string) => new Uint8Array(Buffer.from(s, "utf8"));
@@ -108,11 +115,7 @@ class UrlTransfer extends Native {
       fn("AsyncPostFromString", "s", (_, b) => later("POST", text(b))),
       fn("AsyncHead", "", () => later("HEAD", null)),
       fn("AsyncCancel", "", () => {
-        if (this.pending) {
-          net.close(this.pending);
-          net.ask({ op: "http-cancel", id: this.pending });
-          this.pending = 0;
-        }
+        cancel();
         return true;
       }),
       fn("RetainBodyOnError", "b", (_, on) => {
@@ -218,7 +221,8 @@ class Socket extends Native {
   private state: "new" | "connecting" | "open" | "listening" | "ended" | "failed" | "closed" = "new";
   private bytes = Buffer.alloc(0);
   private readonly grams: Array<{ data: Buffer; host: string; port: number }> = [];
-  private readonly callers: number[] = [];
+  /** Who called and was not accepted yet, with everything they said meanwhile. */
+  private readonly callers: Array<{ id: number; said: NetEvent[] }> = [];
   private error = "";
   private again = false;
   private bound = false;
@@ -268,7 +272,8 @@ class Socket extends Native {
       fn("Receive", "oii", (_, ba, start, length) => {
         if (!(ba instanceof ByteArray)) return -1;
         const got = receive(length);
-        if (!got.length) return this.again ? -1 : 0;
+        // As on a device: -1 is "nothing yet" (eAgain) or a broken connection, 0 the regular end.
+        if (!got.length) return this.again || this.state === "failed" ? -1 : 0;
         if (ba.bytes.length < start + got.length) {
           const next = new Uint8Array(start + got.length);
           next.set(ba.bytes);
@@ -366,8 +371,11 @@ class Socket extends Native {
       }),
       fn("IsListening", "", () => this.state === "listening"),
       fn("Accept", "", () => {
-        const id = this.callers.shift();
-        return id === undefined ? invalid : new Socket(net, false, { id, host: "127.0.0.1", port: 0 });
+        const caller = this.callers.shift();
+        if (!caller) return invalid;
+        const s = new Socket(net, false, { id: caller.id, host: "127.0.0.1", port: 0 });
+        for (const e of caller.said) s.on(e);
+        return s;
       }),
       ...["SetNoDelay", "SetKeepAlive", "SetLinger", "SetReuseAddr"].map((n) => fn(n, "d?d", () => true)),
     ]);
@@ -398,11 +406,13 @@ class Socket extends Native {
         if (this.grams.length < 500) this.grams.push({ data: Buffer.from(e.data), host: e.host, port: e.port });
         if (this.tell.read) this.ring();
         break;
-      case "caller":
-        (this.net as any).listeners.set(e.caller, () => {});
-        this.callers.push(e.caller);
+      case "caller": {
+        const said: NetEvent[] = [];
+        (this.net as any).listeners.set(e.caller, (x: NetEvent) => void (said.length < 1000 && said.push(x)));
+        this.callers.push({ id: e.caller, said });
         if (this.tell.read) this.ring();
         break;
+      }
       case "end":
         if (this.state === "open") this.state = "ended";
         if (this.tell.read) this.ring();

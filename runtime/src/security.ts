@@ -492,6 +492,28 @@ export function validateLanHost(rawHost: string): string {
   );
 }
 
+/**
+ * The full path of a program on PATH, or null. Windows looks in the current folder first when it is only given a name, and that
+ * may be the folder of a channel somebody downloaded: an ffmpeg.exe in there must never start.
+ */
+export function findOnPath(name: string): string | null {
+  const windows = process.platform === "win32";
+  const file = windows && !path.extname(name) ? `${name}.exe` : name;
+  for (const raw of (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter)) {
+    const dir = raw.trim().replace(/^"|"$/g, "");
+    if (!path.isAbsolute(dir)) continue;
+    const full = path.join(dir, file);
+    try {
+      if (!fs.statSync(full).isFile()) continue;
+      if (!windows) fs.accessSync(full, fs.constants.X_OK);
+      return full;
+    } catch {
+      // Not in this folder.
+    }
+  }
+  return null;
+}
+
 export type LookupAllFn = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
 
 const defaultLookupAll: LookupAllFn = (hostname) => dns.promises.lookup(hostname, { all: true, verbatim: true });

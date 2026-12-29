@@ -69,7 +69,7 @@ const result = await source.start();     // { ok: false, reason: "not-installed"
 source.writeFrame(pixels, ptsUs);        // false when ffmpeg cannot keep up and the picture was skipped
 ```
 
-`source` is `"raw"`, `"test"` or `"input"` with your own `input` arguments. `segmentSeconds` must be the same as the bridge's. ffmpeg is looked for in `ffmpeg`, then `FFMPEG_PATH`, then `PATH`. Encoders of the graphics card are tried only with `hardware: true`. ffmpeg ends with `stop()` and with the program.
+`source` is `"raw"`, `"test"` or `"input"` with your own `input` arguments. `segmentSeconds` must be the same as the bridge's. ffmpeg is looked for in `ffmpeg`, then `FFMPEG_PATH`, then `PATH`, and never in the current folder. Encoders of the graphics card are tried only with `hardware: true`. ffmpeg ends with `stop()` and with the program.
 
 **RokuKit does not contain ffmpeg.** The common builds include x264 and are under the GPL. Shipping one with your program would bring the GPL's conditions with it, so people install ffmpeg themselves. An encoder of your own, such as WebCodecs, needs no ffmpeg.
 
@@ -86,6 +86,7 @@ source.writeFrame(pixels, ptsUs);        // false when ffmpeg cannot keep up and
 | `address` | 0.0.0.0 | `127.0.0.1` keeps everything on this computer |
 | `discoveryPort` | 47820 | 0 turns discovery off |
 | `maxTvs` | 1 | With one, a new TV replaces the old one |
+| `sessionTimeoutMs` | 120000 | How long a TV that lost its connection can come back without a new code |
 | `newCodeForEachTv` | false | A new code after another TV has paired |
 
 Also: `stop()`, `disconnect()`, `newCode()`, `restartStream()`, `sourceChanged()`, `stats()`, and the getters `code`, `port`, `connected`, `addresses`.
@@ -173,7 +174,7 @@ Unknown messages are ignored on both sides.
 
 - Only private and loopback addresses are served. Requests with a host name in `Host` (DNS rebinding) or with an `Origin` header (web pages) get 403. There are no CORS headers.
 - The code has four of 17 letters and comes from the system's secure random source. An address has five wrong tries a minute. After 20 wrong tries in all, the code changes and pairing pauses for a minute.
-- A token has 32 random bytes, belongs to one pairing and ends with it or with the bridge. Codes and tokens are never logged by the bridge. `rokukit cast` prints the code because you need it.
+- A token has 32 random bytes, belongs to one pairing and ends with it or with the bridge: when the TV leaves, or two minutes after its connection was lost. Codes and tokens are never logged by the bridge. `rokukit cast` prints the code because you need it.
 - Connections, downloads, message sizes and message rates are limited, and memory stays within `maxBytes`.
 - **The connection is not encrypted**: Roku's sockets have no TLS. Someone who can read the traffic of your network can see the picture and the token. Do not cast secrets in a network you do not trust.
 

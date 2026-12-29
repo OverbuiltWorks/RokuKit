@@ -11,7 +11,7 @@ Every request except the first carries the header `x-room-token`.
 | Request | Meaning |
 | --- | --- |
 | `POST /api/tv/room` `{ v: 1, app, code?, token? }` | Opens a room, or gives the same one back to a host that restarted. Answer `201 { v, code, token, join }`. `join` is the address to show as a QR code. |
-| `GET /api/tv/<code>/poll?after=<n>&epoch=<e>` | Waits up to 20 seconds for something new. Answer `{ epoch, events }`. `after` is the highest `n` already handled; the relay may forget everything up to it. A new `epoch` means that the relay lost its memory. |
+| `GET /api/tv/<code>/poll?after=<n>&epoch=<e>` | Waits up to 20 seconds for something new. Answer `{ epoch, events }`. `after` is the highest `n` already handled; the relay may forget everything up to it. `epoch` is a text of 1 to 40 characters, never empty; the TV sends it back URL-encoded. A new one means that the relay lost its memory. |
 | `POST /api/tv/<code>/send` `{ out: [...] }` | Up to 60 parts, each `{ id, d }`. `id` 0 is everybody. `keep: true` means that only the newest matters: the relay shows it again to a phone that comes back. `kick: true` sends a phone away for good. |
 | `POST /api/tv/<code>/end` `{}` | The room is over. |
 

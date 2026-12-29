@@ -468,8 +468,8 @@ async function runLive(options: RunSimOptions, steps: SimScriptStep[], c: LiveCo
 export async function runChannelSimulation(options: RunSimOptions): Promise<SimRunResult> {
   const started = Date.now();
   const projectDir = path.resolve(options.projectDir);
-  const width = Math.max(320, Math.min(1920, options.width || 1280));
-  const height = Math.max(180, Math.min(1080, options.height || 720));
+  const width = Math.round(Math.max(320, Math.min(1920, options.width || 1280)));
+  const height = Math.round(Math.max(180, Math.min(1080, options.height || 720)));
   const outDir = path.resolve(options.outDir || path.join(projectDir, "dist", "sim-frames"));
 
   const emptyState: SimScreenState = {

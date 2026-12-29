@@ -8,7 +8,7 @@ import { Duplex } from "stream";
 import {
   AacConfig, AvcConfig, avccToAnnexB, joinAnnexB, NAL, parseAudioConfig, parseAvcC, PlaylistEntry, SAMPLES_PER_FRAME, silentAdts, splitAdts, splitAnnexB, targetFor, TICKS, toAdts, TsFrame, TsMuxer, usableAac, writePlaylist,
 } from "./castMux";
-import { ipv4FromMappedIpv6, isLanIpAddress } from "./security";
+import { findOnPath, ipv4FromMappedIpv6, isLanIpAddress } from "./security";
 import { acceptWebSocket, WsConnection } from "./wsServer";
 
 export { AacConfig, AvcConfig, avccToAnnexB, parseAudioConfig, parseAvcC } from "./castMux";
@@ -464,6 +464,7 @@ export class RokuCastBridge {
   private pendingUdp: dgram.Socket | null = null;
   private gen = 0;
   private stopPromise: Promise<void> | null = null;
+  private startPromise: Promise<void> | null = null;
   private discovery: CastStats["discovery"] = "off";
   private readonly timers: NodeJS.Timeout[] = [];
   private readonly sessions = new Map<string, Session>();
@@ -516,7 +517,18 @@ export class RokuCastBridge {
     return lanInterfaces().map((i) => i.address);
   }
 
-  async start(): Promise<void> {
+  /** Ready when it resolves. A second call while it starts waits for the same start. */
+  start(): Promise<void> {
+    if (this.startPromise) return this.startPromise;
+    const run = this.begin();
+    this.startPromise = run;
+    const over = () => {
+      if (this.startPromise === run) this.startPromise = null;
+    };
+    run.then(over, over);
+    return run;
+  }
+  private async begin(): Promise<void> {
     if (this.server) return;
     if (this.stopPromise) await this.stopPromise;
     if (this.server) return;
@@ -573,6 +585,7 @@ export class RokuCastBridge {
 
   async stop(): Promise<void> {
     this.gen++;
+    this.startPromise = null;
     const server = this.server;
     const udp = this.udp;
     const pendingUdp = this.pendingUdp;
@@ -1108,7 +1121,14 @@ function tryRun(file: string, args: string[], ms: number, onSpawn?: (c: ChildPro
   return new Promise((done) => {
     let out = "";
     let missing = false;
-    const c = own(spawn(file, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }));
+    let c: ChildProcess;
+    try {
+      c = own(spawn(file, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }));
+    } catch {
+      // Something that is no program at all, for example a .cmd file.
+      done({ code: null, out, missing: true });
+      return;
+    }
     onSpawn?.(c);
     const timer = setTimeout(() => c.kill("SIGKILL"), ms).unref();
     const add = (d: Buffer) => (out = (out + d.toString("utf8")).slice(-4000));
@@ -1124,6 +1144,16 @@ function tryRun(file: string, args: string[], ms: number, onSpawn?: (c: ChildPro
       if (!missing) done({ code, out, missing });
     });
   });
+}
+
+/** Where ffmpeg is, or null. A path that was given and does not work is an answer, not a reason to use another one. */
+async function locateFfmpeg(explicit: string | undefined, run: (file: string, args: string[], ms: number) => Promise<{ code: number | null; out: string; missing: boolean }>): Promise<string | null> {
+  const given = explicit || process.env.FFMPEG_PATH || "ffmpeg";
+  // A name alone is looked up on PATH here, because Windows would try the current folder first.
+  const file = /[\\/]/.test(given) ? given : findOnPath(given);
+  if (!file) return null;
+  const r = await run(file, ["-hide_banner", "-version"], 10_000);
+  return !r.missing && r.code === 0 && /ffmpeg version/i.test(r.out) ? file : null;
 }
 
 const MAX_FLV_BUFFER = 16 * 1024 * 1024;
@@ -1191,6 +1221,8 @@ export class FfmpegSource {
   private probeChild: ChildProcess | null = null;
   private fpsArgs: string[] = ["-fps_mode", "cfr"];
   private stopping: Promise<void> | null = null;
+  /** Counts starts and stops: whatever began before the last of them has nothing to say any more. */
+  private gen = 0;
   private base = 0;
   private hasBase = false;
   readonly width: number;
@@ -1205,52 +1237,40 @@ export class FfmpegSource {
   }
 
   /** Where ffmpeg is, or null. */
-  static async find(explicit?: string): Promise<string | null> {
-    // A path that was given and does not work is an answer, not a reason to use another one.
-    const given = explicit || process.env.FFMPEG_PATH;
-    const file = given || "ffmpeg";
-    const r = await tryRun(file, ["-hide_banner", "-version"], 10_000);
-    return !r.missing && r.code === 0 && /ffmpeg version/i.test(r.out) ? file : null;
+  static find(explicit?: string): Promise<string | null> {
+    return locateFfmpeg(explicit, tryRun);
   }
 
   async start(): Promise<FfmpegResult> {
     if (this.state === "running" || this.state === "starting") return { ok: false, reason: "failed", message: "This source already runs." };
     if (this.o.source === "input" && !this.o.input?.length) return this.fail("No input for ffmpeg was given.");
+    const gen = ++this.gen;
     this.state = "starting";
     this.stopping = null;
     this.fpsArgs = ["-fps_mode", "cfr"];
-    const file = await this.findFfmpeg(this.o.ffmpeg);
-    if (this.wasStopped()) return { ok: false, reason: "failed", message: "Stopped." };
+    const file = await locateFfmpeg(this.o.ffmpeg, (f, args, ms) => this.runProbe(gen, f, args, ms));
+    if (this.gen !== gen) return { ok: false, reason: "failed", message: "Stopped." };
     if (!file) {
       this.state = "not-installed";
       return { ok: false, reason: "not-installed", message: "ffmpeg is not installed. Install it from ffmpeg.org, or set FFMPEG_PATH to where it is." };
     }
-    const encoder = await this.pickEncoder(file);
-    if (this.wasStopped()) return { ok: false, reason: "failed", message: "Stopped." };
+    const encoder = await this.pickEncoder(gen, file);
+    if (this.gen !== gen) return { ok: false, reason: "failed", message: "Stopped." };
     if (!encoder) return this.fail("This ffmpeg has no H.264 encoder that works here.");
     this.encoder = encoder;
     return this.launch(file, encoder);
   }
-  private async runProbe(file: string, args: string[], ms: number): Promise<{ code: number | null; out: string; missing: boolean }> {
+  private async runProbe(gen: number, file: string, args: string[], ms: number): Promise<{ code: number | null; out: string; missing: boolean }> {
     let active: ChildProcess | null = null;
     try {
       return await tryRun(file, args, ms, (c) => {
         active = c;
-        this.probeChild = c;
-        if (this.wasStopped()) c.kill("SIGKILL");
+        if (this.gen === gen) this.probeChild = c;
+        else c.kill("SIGKILL");
       });
     } finally {
       if (this.probeChild === active) this.probeChild = null;
     }
-  }
-  private async findFfmpeg(explicit?: string): Promise<string | null> {
-    const given = explicit || process.env.FFMPEG_PATH;
-    const file = given || "ffmpeg";
-    const r = await this.runProbe(file, ["-hide_banner", "-version"], 10_000);
-    return !r.missing && r.code === 0 && /ffmpeg version/i.test(r.out) ? file : null;
-  }
-  private wasStopped(): boolean {
-    return (this.state as string) === "stopped";
   }
   private fail(message: string): FfmpegResult {
     this.state = "failed";
@@ -1258,21 +1278,22 @@ export class FfmpegSource {
   }
 
   /** An encoder that is listed may still not work, for example without the graphics card it is for. So try it. */
-  private async pickEncoder(file: string): Promise<string | null> {
+  private async pickEncoder(gen: number, file: string): Promise<string | null> {
     const probe = (e: string) =>
       this.runProbe(
+        gen,
         file,
         ["-v", "error", "-f", "lavfi", "-i", `color=black:s=${this.width}x${this.height}:r=${this.fps}`, "-frames:v", "3", ...this.encoding(e), ...this.fpsArgs, "-f", "null", "-"],
         15_000
       );
     for (const e of [...(this.o.hardware ? HARDWARE : []), ...SOFTWARE]) {
       let r = await probe(e);
-      if (this.wasStopped()) return null;
+      if (this.gen !== gen) return null;
       if (!r.missing && r.code !== 0 && this.fpsArgs[0] === "-fps_mode" && needsLegacyVsync(r.out)) {
         // FFmpeg < 5.1 uses -vsync cfr instead of -fps_mode cfr.
         this.fpsArgs = ["-vsync", "cfr"];
         r = await probe(e);
-        if (this.wasStopped()) return null;
+        if (this.gen !== gen) return null;
       }
       if (!r.missing && r.code === 0) return e;
     }
@@ -1305,17 +1326,24 @@ export class FfmpegSource {
       ...(raw ? ["-an"] : ["-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2"]),
       "-max_interleave_delta", "500000", "-flush_packets", "1", "-flvflags", "no_duration_filesize+no_sequence_end", "-f", "flv", "pipe:1",
     ];
-    const child = own(spawn(file, args, { windowsHide: true, stdio: [raw ? "pipe" : "ignore", "pipe", "pipe"] }));
+    let child: ChildProcess;
+    try {
+      child = own(spawn(file, args, { windowsHide: true, stdio: [raw ? "pipe" : "ignore", "pipe", "pipe"] }));
+    } catch (e) {
+      return Promise.resolve(this.fail(`ffmpeg did not start: ${(e as Error).message}`));
+    }
     this.child = child;
+    const gen = this.gen;
     this.hasBase = false;
     this.base = 0;
     let said = "";
     let flowing = false;
+    const current = () => this.gen === gen;
     child.stderr!.on("data", (d: Buffer) => (said = (said + d.toString("utf8")).slice(-2000)));
     child.stdin?.on("error", () => {});
     return new Promise((done) => {
       const go = () => {
-        if (flowing) return;
+        if (flowing || !current()) return;
         flowing = true;
         this.state = "running";
         done({ ok: true, encoder });
@@ -1325,6 +1353,8 @@ export class FfmpegSource {
         go();
       });
       child.stdout!.on("data", (d: Buffer) => {
+        // What an ffmpeg that was stopped still had in its pipe belongs to a stream that is over.
+        if (!current()) return;
         try {
           flv.take(d);
         } catch (e) {
@@ -1333,15 +1363,15 @@ export class FfmpegSource {
         }
       });
       const over = (why: string | null) => {
-        if (this.child !== child) return;
-        this.child = null;
-        if (this.state !== "stopped") this.state = why ? "failed" : "stopped";
-        if (!flowing) done({ ok: false, reason: "failed", message: why ?? "ffmpeg ended without sending a picture." });
-        else this.o.onEnd?.(why);
+        const latest = this.child === child;
+        if (latest) this.child = null;
+        if (current()) this.state = why ? "failed" : "stopped";
+        if (!flowing) done({ ok: false, reason: "failed", message: current() ? why ?? "ffmpeg ended without sending a picture." : "Stopped." });
+        else if (latest) this.o.onEnd?.(why);
         flowing = true;
       };
       child.once("error", (e) => over(e.message));
-      child.once("close", (code) => over(this.state === "stopped" || code === 0 ? null : said.trim().split(/\r?\n/).slice(-3).join(" ") || `ffmpeg ended with code ${code}`));
+      child.once("close", (code) => over(!current() || code === 0 ? null : said.trim().split(/\r?\n/).slice(-3).join(" ") || `ffmpeg ended with code ${code}`));
       // With raw pictures nothing comes out before the first one goes in.
       if (raw) child.once("spawn", go);
     });
@@ -1368,6 +1398,7 @@ export class FfmpegSource {
   }
 
   stop(): Promise<void> {
+    this.gen++;
     this.state = "stopped";
     const procs = [this.child, this.probeChild].filter((c): c is ChildProcess => c !== null && c.exitCode === null && c.signalCode === null);
     if (!procs.length) return this.stopping ?? Promise.resolve();

@@ -59,6 +59,7 @@ export class PartyRelay {
       const ws = acceptWebSocket(req, socket, head);
       if (!ws) return;
       this.sockets.add(ws);
+      ws.handlers.closed = () => this.sockets.delete(ws);
       if (!room || this.down) {
         ws.send('{"t":"bye","code":4404}');
         ws.close(4404);
@@ -116,14 +117,20 @@ export class PartyRelay {
       req.socket.destroy();
       return;
     }
-    let text = "";
-    for await (const d of req) if ((text += d).length > 256 * 1024) return answer(413, { error: "too big" });
+    // Put together before it is read as text: a letter of several bytes may arrive in two pieces.
+    const pieces: Buffer[] = [];
+    let size = 0;
+    for await (const d of req) {
+      pieces.push(d as Buffer);
+      if ((size += (d as Buffer).length) > 256 * 1024) return answer(413, { error: "too big" });
+    }
     let body: any = {};
     try {
-      body = text ? JSON.parse(text) : {};
+      if (size) body = JSON.parse(Buffer.concat(pieces).toString("utf8"));
     } catch {
       return answer(400, { error: "bad json" });
     }
+    if (!body || typeof body !== "object") return answer(400, { error: "bad json" });
     if (url.pathname === "/api/tv/room" && req.method === "POST") {
       const known = typeof body.code === "string" ? this.rooms.get(body.code) : undefined;
       let room = known && known.token === body.token ? known : undefined;

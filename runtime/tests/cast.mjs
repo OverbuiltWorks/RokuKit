@@ -890,6 +890,68 @@ setTimeout(() => {}, 10000);
   }
 });
 
+await test("Bridge: start() called twice waits for the same start", async () => {
+  const b = new RokuCastBridge({ address: HERE, port: await freePort(), discoveryPort: 0 });
+  const first = b.start();
+  await b.start();
+  assert.ok(b.port > 0 && b.code.length === 4, "ready when the second call returns as well");
+  await first;
+  await b.stop();
+  const taken = net.createServer();
+  await new Promise((r) => taken.listen(0, HERE, r));
+  const no = new RokuCastBridge({ address: HERE, port: taken.address().port, discoveryPort: 0 });
+  const both = await Promise.allSettled([no.start(), no.start()]);
+  assert.deepEqual(both.map((x) => x.status), ["rejected", "rejected"], "and fails for both");
+  await new Promise((r) => taken.close(r));
+  await no.start();
+  assert.ok(no.port > 0, "a failed start can be repeated");
+  await no.stop();
+});
+
+await test("FfmpegSource: a file that is no program is reported and does not block the source", async () => {
+  const file = path.join(TMP, process.platform === "win32" ? "not-a-program.cmd" : "not-a-program");
+  fs.writeFileSync(file, "@echo off\r\n");
+  const s = new FfmpegSource({ pushVideo() {}, pushAudio() {} }, { source: "test", ffmpeg: file });
+  for (let i = 0; i < 2; i++) {
+    const r = await s.start();
+    assert.deepEqual([r.ok, r.reason, s.state], [false, "not-installed", "not-installed"], `try ${i + 1}`);
+  }
+});
+
+await withFfmpeg("FfmpegSource: stop and start in quick succession leave one ffmpeg, and stop() ends that one", async () => {
+  const pids = new Set();
+  const late = [];
+  let stopped = false;
+  const s = new FfmpegSource({ pushVideo: () => stopped && late.push("video"), pushAudio: () => stopped && late.push("audio") }, { source: "test", width: 320, height: 180 });
+  Object.defineProperty(s, "child", { get: () => s.held ?? null, set: (c) => { s.held = c; if (c) pids.add(c.pid); } });
+  // While it still looks for an encoder, and again right after ffmpeg was launched.
+  const one = s.start();
+  await sleep(60);
+  void s.stop();
+  const two = s.start();
+  assert.deepEqual([(await one).ok, (await two).ok], [false, true], "only the last start counts");
+  void s.stop();
+  const three = s.start();
+  assert.ok((await three).ok);
+  assert.equal(s.state, "running");
+  await s.stop();
+  stopped = true;
+  const alive = () => [...pids].filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
+  await until(() => !alive().length, 3000, "every ffmpeg has ended");
+  await sleep(200);
+  assert.deepEqual([s.state, late], ["stopped", []]);
+
+  // Stopped between the launch and the first picture: start() has to answer although another start took over.
+  const raw = new FfmpegSource({ pushVideo() {}, pushAudio() {} }, { source: "test", width: 320, height: 180 });
+  const launch = raw.launch.bind(raw);
+  let next = null;
+  raw.launch = (...a) => { const r = launch(...a); if (!next) { void raw.stop(); next = raw.start(); } return r; };
+  const answers = await Promise.race([Promise.all([raw.start(), sleep(0).then(async () => { await until(() => next, 5000, "second start"); return next; })]), sleep(15000).then(() => null)]);
+  assert.ok(answers, "both starts answered");
+  assert.deepEqual(answers.map((a) => a.ok), [false, true]);
+  await raw.stop();
+});
+
 await test("Bundling: only Node built-ins and four files, and nothing happens on import", () => {
   const seen = new Set();
   const walk = (file) => {
@@ -906,10 +968,105 @@ await test("Bundling: only Node built-ins and four files, and nothing happens on
   assert.equal(r.stdout.trim(), "0 0", r.stderr);
 });
 
-await test("The sample holds the same files as sdk/", () => {
+await test("Every copy of an SDK file in samples and fixtures is the one in sdk/", () => {
   const same = (a, b) => assert.equal(fs.readFileSync(a, "utf8").replace(/\r/g, ""), fs.readFileSync(b, "utf8").replace(/\r/g, ""), `${path.relative(ROOT, b)} is not a copy of ${path.relative(ROOT, a)}`);
   for (const f of ["RokuCastPlayer.xml", "RokuCastPlayer.bs", "RokuCastTask.xml", "RokuCastTask.bs"]) same(path.join(ROOT, "sdk", f), path.join(SAMPLE, "components", f));
-  same(path.join(ROOT, "sdk", "rokukit-net.bs"), path.join(SAMPLE, "source", "rokukit-net.bs"));
+  let copies = 0;
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, e.name);
+      if (e.isDirectory()) e.name !== "dist" && walk(file);
+      else if (/\.(bs|xml)$/.test(e.name) && fs.existsSync(path.join(ROOT, "sdk", e.name))) {
+        same(path.join(ROOT, "sdk", e.name), file);
+        copies++;
+      }
+    }
+  };
+  walk(path.join(ROOT, "samples"));
+  walk(path.join(RUNTIME, "tests", "fixtures"));
+  assert.ok(copies >= 11, `${copies} copies found`);
+});
+
+await test("On a device: no endless wake-ups from a failed socket, and no event is lost when two come at once", async () => {
+  // Sockets and fields as the Roku documentation describes them, in cases the simulator's own do not get into.
+  const dir = path.join(TMP, "device-traps");
+  fs.mkdirSync(path.join(dir, "source"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "manifest"), "title=Traps\nmajor_version=1\nminor_version=0\nbuild_version=1\n");
+  for (const f of ["rokukit-net.bs", "RokuCastPlayer.bs"]) fs.copyFileSync(path.join(ROOT, "sdk", f), path.join(dir, "source", f));
+  fs.writeFileSync(path.join(dir, "source", "main.bs"), `sub Main()
+  port = CreateObject("roMessagePort")
+  ' Refused: counts as writable, is not connected, and says nothing about an exception.
+  ws = new RkWebSocket(port)
+  s = socket(true, false, false)
+  ws["sock"] = s
+  ws["state"] = "connecting"
+  ws["wantwrite"] = true
+  ws["deadline"] = 60000
+  print "refused " + ws.tick().Count().ToStr() + " " + FormatJson(s.asked)
+  ' Nothing there yet, although it says it is readable: go on.
+  ws = opened(port, socket(true, true, true))
+  print "nothing yet " + ws.tick().Count().ToStr() + " " + ws.state
+  ' Broken: readable for ever, and every Receive fails.
+  ws = opened(port, socket(true, true, false))
+  print "broken " + ws.tick()[0].kind + " " + ws.state
+  ' "linked" is handled when the field already holds the "status" after it.
+  m.active = true
+  m.linked = false
+  m.playing = false
+  m.castTask = { event: { kind: "status", title: "", text: "", live: false } }
+  onCastEvent({ getData: function() as object
+    return { kind: "linked" }
+  end function })
+  print "linked " + m.linked.ToStr()
+end sub
+function opened(port as object, s as object) as object
+  ws = new RkWebSocket(port)
+  ws["sock"] = s
+  ws["state"] = "open"
+  ws["pingat"] = 60000
+  return ws
+end function
+function socket(writable as boolean, readable as boolean, again as boolean) as object
+  return {
+    w: writable, r: readable, a: again, asked: []
+    IsWritable: function() as boolean
+      return m.w
+    end function
+    IsReadable: function() as boolean
+      return m.r
+    end function
+    IsConnected: function() as boolean
+      return false
+    end function
+    IsException: function() as boolean
+      return false
+    end function
+    GetCountRcvBuf: function() as integer
+      return 0
+    end function
+    Receive: function(b as object, at as integer, n as integer) as integer
+      return -1
+    end function
+    eAgain: function() as boolean
+      return m.a
+    end function
+    eWouldBlock: function() as boolean
+      return m.a
+    end function
+    NotifyWritable: sub(on as boolean)
+      m.asked.Push(on)
+    end sub
+    Close: sub()
+    end sub
+  }
+end function`);
+  const tv = await LiveChannel.start({ projectDir: dir });
+  try {
+    await tv.advance(100);
+    assert.deepEqual(tv.log.map((l) => l.line), ["refused 0 [false]", "nothing yet 0 open", "broken closed closed", "linked true"]);
+  } finally {
+    await tv.stop();
+  }
 });
 
 // ---- command line and ffmpeg
@@ -1211,6 +1368,59 @@ await test("A code in a deep link connects at once; locked and unreachable compu
   await run(() => {}, async (b) => until(() => b.connected, 5000, "connected by deep link"));
   await run(async (b) => { for (let i = 0; i < 5; i++) await pair(b, wrongCode(b)); }, async (b, tv) => assert.ok(await tv.waitForText("Too many wrong codes. Wait a minute", 5000)));
   await run((b) => b.server.removeAllListeners("connection").on("connection", (s) => s.destroy()), async (b, tv) => assert.ok(await tv.waitForText("Are the TV and the computer in the same network", 5000)));
+});
+
+await test("Two computers that answer at the same moment both stay in the list", async () => {
+  // The task's own functions with a clock and a finder made here, so that both answers always come together.
+  const dir = path.join(TMP, "two-hosts");
+  fs.mkdirSync(path.join(dir, "source"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "manifest"), "title=Two\nmajor_version=1\nminor_version=0\nbuild_version=1\n");
+  fs.copyFileSync(path.join(ROOT, "sdk", "rokukit-net.bs"), path.join(dir, "source", "rokukit-net.bs"));
+  fs.copyFileSync(path.join(ROOT, "sdk", "RokuCastTask.bs"), path.join(dir, "source", "RokuCastTask.bs"));
+  fs.writeFileSync(path.join(dir, "source", "main.bs"), `sub Main()
+  m.top = { event: invalid }
+  m.clock = { now: 0, TotalMilliseconds: function() as integer
+    return m.now
+  end function }
+  m.finder = { hosts: {}, tick: sub()
+  end sub }
+  m.phase = "find"
+  m.seen = {}
+  answer(["one"])
+  for i = 1 to 12
+    m.clock.now = i * 1000
+    answer(["one", "two"])
+    castTick()
+  end for
+  print "both " + listed()
+  for i = 13 to 24
+    m.clock.now = i * 1000
+    answer(["two"])
+    castTick()
+  end for
+  print "one has gone " + listed()
+end sub
+' As RkDiscovery.handle() does it: every host is kept, the last one is returned.
+sub answer(ids as object)
+  host = invalid
+  for each id in ids
+    host = { id: id, name: "PC", address: "127.0.0.1", port: 1, v: 1, fresh: true }
+    m.finder.hosts[id] = host
+  end for
+  castFound(host)
+end sub
+function listed() as string
+  names = m.top.event.hosts.Keys()
+  names.Sort()
+  return FormatJson(names)
+end function`);
+  const tv = await LiveChannel.start({ projectDir: dir });
+  try {
+    await tv.advance(100);
+    assert.deepEqual(tv.log.map((l) => l.line), ['both ["one","two"]', 'one has gone ["two"]']);
+  } finally {
+    await tv.stop();
+  }
 });
 
 await withFfmpeg("The player in a channel that designs for 1280x720, with an address instead of discovery", async () => {

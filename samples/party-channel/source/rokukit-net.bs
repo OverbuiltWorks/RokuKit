@@ -272,7 +272,7 @@ class RkRoomHost
             return events
         end if
         head = { headers: { "x-room-token": m.token }, timeoutms: 40000 }
-        if not m.http.busy("poll") then m.http.get(m.relay + "/api/tv/" + m.code + "/poll?after=" + m.after.ToStr() + "&epoch=" + m.epoch, "poll", head)
+        if not m.http.busy("poll") then m.http.get(m.relay + "/api/tv/" + m.code + "/poll?after=" + m.after.ToStr() + "&epoch=" + m.epoch.EncodeUriComponent(), "poll", head)
         ' A few times a second at most, however much there is to say: every request costs the relay something.
         if now - m.lastsend >= 120 and not m.http.busy("send") and (m.out.Count() > 0 or m.latestorder.Count() > 0)
             parts = []
@@ -297,7 +297,9 @@ class RkRoomHost
 
     private sub requeueSending()
         if m.sending = invalid then return
-        ' Not delivered. What is newer goes first, so only fill in what nothing newer replaced.
+        ' Not delivered. Messages go out again in front of those that came later. Of what a phone shows only the newest counts, so
+        ' that is only filled in where nothing newer replaced it.
+        waiting = []
         for each p in m.sending
             if p.keep = true
                 key = p.id.ToStr()
@@ -305,10 +307,15 @@ class RkRoomHost
                     m.latestorder.Push(key)
                     m.latest[key] = p.d
                 end if
-            else if m.out.Count() < 400
-                m.out.Push(p)
+            else
+                waiting.Push(p)
             end if
         end for
+        waiting.Append(m.out)
+        while waiting.Count() > 400
+            waiting.Shift()
+        end while
+        m.out = waiting
         m.sending = invalid
     end sub
 
@@ -355,7 +362,9 @@ class RkRoomHost
             m.stage = "opening"
             return events
         end if
-        if not r.ok
+        ' A sign-in page of a hotel or a guest network answers everything with 200. Without an epoch it was not the relay, and
+        ' asking again at once would go on without a pause.
+        if not r.ok or (r.tag = "poll" and rkText(r.json.epoch, 40) = "")
             if r.tag = "send" and m.sending <> invalid
                 if r.status = 413 and m.sending.Count() > 1
                     nextmax = m.sending.Count() \ 2
@@ -530,6 +539,10 @@ class RkWebSocket
                 m.greet()
             else if m.sock.IsException()
                 return m.fail(1006, "refused")
+            else if m.sock.IsWritable()
+                ' A connection that failed can count as writable. The device would report that without a pause until the deadline,
+                ' so from here on only tick() looks.
+                m.syncWritable(false)
             end if
         end if
         m.flush()
@@ -545,7 +558,9 @@ class RkWebSocket
                 m.inbox.Append(piece.Slice(0, got))
                 if m.inbox.Count() > m.maxbytes + 65536 then return m.fail(1009, "too big")
             else
-                ended = got = 0
+                ' 0 is the regular end. Below that nothing has come yet, or the connection is broken; a broken one stays readable,
+                ' and would wake this task without a pause until the next ping fails.
+                ended = got = 0 or not (m.sock.eAgain() or m.sock.eWouldBlock())
                 exit while
             end if
         end while
@@ -747,7 +762,7 @@ class RkWebSocket
             m.outbox.Shift()
             m.outat = 0
         end while
-        m.syncWritable(m.state = "connecting" or m.outbox.Count() > 0)
+        if m.state <> "connecting" then m.syncWritable(m.outbox.Count() > 0)
     end sub
 
     private function failWith(events as object, code as integer, why as string) as object
@@ -779,7 +794,8 @@ end class
 
 ' Listens for beacons and asks for them: by broadcast, then every address of this device's own network one by one, which also
 ' works where a router drops broadcasts. A beacon is JSON such as { app, v, id, name, port }.
-' handle() gives the host that answered, or invalid: { id, name, address, port, v }
+' handle() gives the host that answered, or invalid: { id, name, address, port, v }. When several answered at once it gives the
+' last one; all of them are in hosts, where fresh is true until you set it to false.
 class RkDiscovery
     hosts = {}
     private port as object
@@ -861,8 +877,9 @@ class RkDiscovery
             if rkText(b.app, 40) = m.app and port > 0 and port < 65536 and rkText(b.id, 40) <> ""
                 ' The sender's address, not one written in the message: nobody can point us somewhere else.
                 from = m.sock.GetReceivedFromAddress().GetHostName()
-                found = { id: rkText(b.id, 40), name: rkText(b.name, 40, "Computer"), address: from, port: Int(port), v: rkNumber(b.v, 0) }
-                m.hosts[found.id] = found
+                found = { id: rkText(b.id, 40), name: rkText(b.name, 40, "Computer"), address: from, port: Int(port), v: rkNumber(b.v, 0), fresh: true }
+                ' Nobody has this many computers. Without a limit, one program on the network could fill the memory.
+                if m.hosts.Count() < 64 or m.hosts[found.id] <> invalid then m.hosts[found.id] = found
             end if
         end while
         return found

@@ -88,9 +88,17 @@ end sub
 
 sub castFound(host as dynamic)
     if host = invalid or m.phase <> "find" then return
-    known = m.seen[host.id] <> invalid
-    m.seen[host.id] = m.clock.TotalMilliseconds()
-    if not known then castHosts()
+    ' Two computers can answer in one message, and host is only the last of them.
+    more = false
+    for each id in m.finder.hosts
+        h = m.finder.hosts[id]
+        if h.fresh
+            h.fresh = false
+            if m.seen[id] = invalid then more = true
+            m.seen[id] = m.clock.TotalMilliseconds()
+        end if
+    end for
+    if more then castHosts()
 end sub
 
 sub castHosts()

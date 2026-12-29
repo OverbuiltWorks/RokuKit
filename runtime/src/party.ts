@@ -60,7 +60,7 @@ export function validatePartyScript(raw: unknown): PartyScript {
     if (!step || typeof step !== "object" || !ACTIONS.has(step.do)) throw new Error(`Step #${i}: unknown action '${String((step as PartyStep)?.do).slice(0, 40)}'`);
     const who = step.who === undefined || step.who === "*" ? [] : ([] as string[]).concat(step.who);
     for (const w of who) if (!s.clients.includes(w)) throw new Error(`Step #${i}: there is no client '${String(w).slice(0, 40)}'`);
-    for (const k of step.keys ?? []) if (!(String(k).toLowerCase() in LIVE_KEYS)) throw new Error(`Step #${i}: unknown key '${String(k).slice(0, 40)}'`);
+    for (const k of step.keys ?? []) if (!Object.prototype.hasOwnProperty.call(LIVE_KEYS, String(k).toLowerCase())) throw new Error(`Step #${i}: unknown key '${String(k).slice(0, 40)}'`);
     if (/^(wait-tv|expect-tv|expect-not-tv)$/.test(step.do) && !step.text) throw new Error(`Step #${i}: '${step.do}' needs a text`);
   });
   for (const h of s.relayHosts ?? []) if (!/^[a-z0-9.-]{1,253}$/i.test(h)) throw new Error("relayHosts are host names");
@@ -295,7 +295,7 @@ export async function runPartyTest(o: PartyOptions): Promise<PartyResult> {
   fs.mkdirSync(outDir, { recursive: true });
   const own = o.relay ? null : await new PartyRelay({ joinBase: `https://${script.relayHosts?.[0] ?? "party.example"}/` }).start();
   const origin = own ? own.origin : new URL(o.relay!).origin;
-  const [width, height] = [o.width ?? 1920, o.height ?? 1080];
+  const [width, height] = [Math.round(Math.max(320, Math.min(1920, o.width || 1920))), Math.round(Math.max(180, Math.min(1080, o.height || 1080)))];
   let tv: LiveChannel | null = null;
   const shots: SheetItem[] = [];
   const phones = new Map<string, VirtualPhone>();

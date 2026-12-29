@@ -215,10 +215,18 @@ async function run(): Promise<void> {
   const proto = InterpreterModule.Interpreter.prototype;
   const exec = proto.exec;
   let main = false;
+  let depth = 0;
   proto.exec = function (statements: any[], ...args: any[]) {
+    // Run() starts another interpreter inside the channel: that one gets its own arguments, and afterwards the channel goes on.
+    const outer = depth > 0 ? world.interpreter : null;
     world.interpreter = this;
-    const result = exec.call(this, statements, ...(main && takesArgs(statements) ? [aa(data.launch)] : args));
-    return result;
+    depth++;
+    try {
+      return exec.call(this, statements, ...(main && !outer && takesArgs(statements) ? [aa(data.launch)] : args));
+    } finally {
+      depth--;
+      if (outer) world.interpreter = outer;
+    }
   };
   const brs = require("brs");
   const read = require("brs/lib/LexerParser").getLexerParserFn;

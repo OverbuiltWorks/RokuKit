@@ -6,6 +6,15 @@ import { Duplex } from "stream";
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 export const MAX_WS_MESSAGE = 1024 * 1024;
+/** Pings are not answered while this much is waiting: somebody who sends them and reads nothing would fill the memory. */
+const MAX_PONG_BACKLOG = 64 * 1024;
+/** How long the other side may take to hang up after the end of a connection. */
+const LINGER_MS = 2000;
+
+function hangUp(socket: Duplex): void {
+  socket.end();
+  setTimeout(() => socket.destroy(), LINGER_MS).unref();
+}
 
 export interface WsHandlers {
   text?(text: string): void;
@@ -28,7 +37,7 @@ export class WsConnection {
     // Node leaves its own half of an upgraded connection open when the other side has gone.
     socket.on("end", () => {
       this.finish(1006);
-      socket.end();
+      hangUp(socket);
     });
     socket.on("error", () => this.finish(1006));
   }
@@ -55,7 +64,7 @@ export class WsConnection {
     b.write(reason, 2, "utf8");
     this.frame(8, b);
     this.finish(code);
-    this.socket.end();
+    hangUp(this.socket);
   }
   destroy(): void {
     this.finish(1006);
@@ -126,19 +135,20 @@ export class WsConnection {
   private got(what: number, last: boolean, data: Buffer): void {
     if (what >= 8) {
       if (!last || data.length > 125 || (what !== 8 && what !== 9 && what !== 10)) return this.close(1002, "protocol error");
-      if (what === 9) this.frame(10, data);
+      if (what === 9 && this.backlog <= MAX_PONG_BACKLOG) this.frame(10, data);
       if (what === 8) {
         if (data.length === 1) return this.close(1002, "protocol error");
         const code = data.length >= 2 ? data.readUInt16BE(0) : 1005;
         this.frame(8, data);
         this.finish(code);
-        this.socket.end();
+        hangUp(this.socket);
       }
       return;
     }
     if (what > 2 || (what === 0) !== (this.kind > 0)) return this.close(1002, "protocol error");
     if (what > 0) this.kind = what;
-    this.parts.push(data);
+    // Empty pieces are allowed, in any number. Keeping them would let a message grow for ever without getting longer.
+    if (data.length) this.parts.push(data);
     this.partsSize += data.length;
     if (this.partsSize > this.maxMessage) return this.close(1009, "too big");
     if (!last) return;
@@ -162,7 +172,9 @@ export function acceptWebSocket(req: http.IncomingMessage, socket: Duplex, head:
     Buffer.from(key, "base64").length !== 16 ||
     req.headers["sec-websocket-version"] !== "13"
   ) {
-    socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    socket.on("error", () => socket.destroy());
+    socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    hangUp(socket);
     return null;
   }
   const accept = crypto.createHash("sha1").update(key + GUID).digest("base64");
