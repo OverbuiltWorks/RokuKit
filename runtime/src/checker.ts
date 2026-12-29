@@ -78,7 +78,8 @@ function collectFilesByExt(rootDir: string, exts: Set<string>, includeTests = fa
     if (!fs.existsSync(dir)) return;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
-      const stat = fs.lstatSync(full);
+      const stat = lstatOrNull(full);
+      if (!stat) continue; // gone since the folder was listed: another run may be using it
       if (stat.isSymbolicLink()) continue;
       if (stat.isDirectory()) {
         if (!includeTests && IGNORED_SCAN_DIRS.has(entry.name.toLowerCase())) continue;
@@ -105,7 +106,8 @@ function estimateZipBytes(projectDir: string): number {
     if (rawTotal > ESTIMATE_RAW_CAP_BYTES) return;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
-      const stat = fs.lstatSync(full);
+      const stat = lstatOrNull(full);
+      if (!stat) continue; // gone since the folder was listed: another run may be using it
       if (stat.isSymbolicLink()) continue;
       if (stat.isDirectory()) {
         if (IGNORED_SCAN_DIRS.has(entry.name.toLowerCase())) continue;

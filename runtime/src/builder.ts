@@ -10,6 +10,7 @@ import {
   safeBrighterScriptOverrides,
   scanPrivacyLeaks,
   validateZipEntryPath,
+  lstatOrNull,
 } from "./security";
 import { BuildOptions, BuildResult, DiagnosticItem, Severity } from "./types";
 
@@ -60,7 +61,8 @@ function collectPackableFiles(stagingDir: string): Record<string, Uint8Array> {
     items.sort((a, b) => a.name.localeCompare(b.name));
     for (const item of items) {
       const fullPath = path.join(dir, item.name);
-      const stat = fs.lstatSync(fullPath);
+      const stat = lstatOrNull(fullPath);
+      if (!stat) continue; // gone since the folder was listed: another run may be using it
       if (stat.isSymbolicLink()) {
         throw new Error(`Refusing symlink in staging output: ${item.name}`);
       }

@@ -186,7 +186,8 @@ export function findSymlinksAndEscapes(rootDir: string): string[] {
     for (const entry of entries) {
       const fullPath = path.join(currentDir, entry.name);
       const rel = normalizePosixPath(path.relative(resolvedRoot, fullPath));
-      const stat = fs.lstatSync(fullPath);
+      const stat = lstatOrNull(fullPath);
+      if (!stat) continue; // gone since the folder was listed: another run may be using it
 
       // Symlinks/junctions are rejected at ANY depth and under ANY directory name (including names that are
       // ignored at the root, e.g. images/bin/), because BrighterScript copies matched files by following links.
@@ -308,7 +309,8 @@ export function scanPrivacyLeaks(rootDir: string): PrivacyLeakHit[] {
     const entries = fs.readdirSync(currentDir, { withFileTypes: true });
     for (const entry of entries) {
       const fullPath = path.join(currentDir, entry.name);
-      const stat = fs.lstatSync(fullPath);
+      const stat = lstatOrNull(fullPath);
+      if (!stat) continue; // gone since the folder was listed: another run may be using it
       if (stat.isSymbolicLink()) {
         continue;
       }

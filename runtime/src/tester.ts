@@ -3,7 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import { DiagnosticSeverity, LogLevel, ProgramBuilder } from "brighterscript";
 import { runBrsIsolated } from "./brsSandbox";
-import { assertNoSymlinksOrEscapes, normalizePosixPath, readTextFileCapped, safeBrighterScriptOverrides } from "./security";
+import { assertNoSymlinksOrEscapes, lstatOrNull, normalizePosixPath, readTextFileCapped, safeBrighterScriptOverrides } from "./security";
 import { TestCaseResult, TestRunResult } from "./types";
 
 /** Upper bound on discovered test cases per run (bounded work for hostile projects). */
@@ -76,7 +76,8 @@ function walkFiles(dir: string, exts: Set<string>): string[] {
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
-    const stat = fs.lstatSync(full);
+    const stat = lstatOrNull(full);
+    if (!stat) continue; // gone since the folder was listed: another run may be using it
     if (stat.isSymbolicLink()) continue;
     if (stat.isDirectory()) {
       out.push(...walkFiles(full, exts));
