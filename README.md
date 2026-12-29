@@ -2,6 +2,10 @@
 
 Local Windows build, simulation, certification audit, and LAN hardware studio for Roku BrighterScript and SceneGraph channels. Published by [Overbuilt Works](https://overbuiltworks.com).
 
+![RokuKit Desktop Studio showing the 1080p SceneGraph visual simulator viewport, clickable Roku remote, and live simulation trace](docs/screenshots/rokukit-studio-simulator.png)
+
+*RokuKit Studio (`v0.2.0`): live 1080p SceneGraph visual simulator, clickable Roku remote, certification audit, BrightScript unit tests, LAN hardware bridge, and MCP server.*
+
 ## What It Does
 
 - **Build & Package (`rokukit build`):** Compiles BrighterScript (`.bs`, `.brs`, SceneGraph `.xml`) with `brighterscript`, requires 0 compile errors, blocks symlinks/junctions, zip-slip paths, and personal path/secret leaks, and writes a Roku `.zip` archive via `fflate`.
