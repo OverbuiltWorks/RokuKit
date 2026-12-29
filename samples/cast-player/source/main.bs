@@ -1,0 +1,28 @@
+' RokuCast sample: finds a computer, asks for its code and shows the live picture.
+
+sub Main(args as dynamic)
+    port = CreateObject("roMessagePort")
+    screen = CreateObject("roSGScreen")
+    screen.SetMessagePort(port)
+    scene = screen.CreateScene("CastScene")
+    input = CreateObject("roInput")
+    input.SetMessagePort(port)
+    openLink(scene, args)
+    screen.Show()
+    while true
+        msg = wait(0, port)
+        if type(msg) = "roSGScreenEvent"
+            if msg.IsScreenClosed() then return
+        else if type(msg) = "roInputEvent"
+            openLink(scene, msg.GetInfo())
+        end if
+    end while
+end sub
+
+' A deep link can carry the code as contentId, so a program on the computer can start this channel and connect at once.
+' mediaType is accepted but changes nothing: there is only one kind of content here.
+sub openLink(scene as object, args as dynamic)
+    if type(args) <> "roAssociativeArray" then return
+    if not rkIsText(args.contentId) or not rkIsText(args.mediaType) then return
+    scene.link = { code: Left(args.contentId, 16), mediatype: Left(args.mediaType, 40) }
+end sub

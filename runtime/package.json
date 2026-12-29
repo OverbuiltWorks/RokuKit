@@ -1,6 +1,6 @@
 {
   "name": "rokukit-runtime",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local Windows Roku build, certification audit, simulation, LAN device bridge, and MCP runtime.",
   "license": "MIT",
   "private": true,
@@ -11,7 +11,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node tests/run.mjs",
+    "test": "node tests/all.mjs",
     "cli": "node dist/cli.js"
   },
   "dependencies": {

@@ -1,0 +1,239 @@
+' Three pages: the list of computers, the code, and the player on top of both.
+
+sub init()
+    m.top.backgroundColor = "0x101014FF"
+    m.top.backgroundUri = ""
+    m.player = m.top.findNode("player")
+    m.player.observeField("hosts", "onHosts")
+    m.player.observeField("state", "onState")
+    m.find = m.top.findNode("find")
+    m.enter = m.top.findNode("enter")
+    m.findTitle = m.top.findNode("findTitle")
+    m.findHelp = m.top.findNode("findHelp")
+    m.findNote = m.top.findNode("findNote")
+    m.enterName = m.top.findNode("enterName")
+    m.enterNote = m.top.findNode("enterNote")
+    m.list = []
+    m.rows = []
+    m.row = 0
+    m.code = ""
+    m.linkcode = ""
+    m.letters = ["B", "C", "D", "F", "G", "H", "J", "K", "M", "N", "P", "Q", "R", "T", "V", "W", "X", "Delete"]
+    m.cell = 0
+    buildRows()
+    buildPad()
+    m.shown = m.top.findNode("shown")
+    m.shown.observeField("fire", "onShown")
+    m.shown.control = "start"
+    openFind("")
+end sub
+
+sub onShown()
+    m.top.signalBeacon("AppLaunchComplete")
+end sub
+
+function tile(parent as object, x as integer, y as integer, w as integer, h as integer, font as string, align as string) as object
+    r = parent.createChild("Rectangle")
+    r.translation = [x, y]
+    r.width = w
+    r.height = h
+    t = r.createChild("Label")
+    pad = 0
+    if align = "left" then pad = 32
+    t.translation = [pad, 0]
+    t.width = w - 2 * pad
+    t.height = h
+    t.horizAlign = align
+    t.vertAlign = "center"
+    t.font = font
+    return { back: r, label: t }
+end function
+
+sub paint(b as object, on as boolean)
+    if on
+        b.back.color = "0xE86F3AFF"
+        b.label.color = "0x101014FF"
+    else
+        b.back.color = "0x23242CFF"
+        b.label.color = "0xF4F4F6FF"
+    end if
+end sub
+
+' ---- computers
+
+sub buildRows()
+    group = m.top.findNode("rows")
+    for i = 0 to 4
+        b = tile(group, 0, i * 106, 1200, 92, "font:MediumBoldSystemFont", "left")
+        b.back.visible = false
+        m.rows.Push(b)
+    end for
+end sub
+
+sub openFind(note as string)
+    m.page = "find"
+    m.find.visible = true
+    m.enter.visible = false
+    m.findNote.text = note
+    m.top.setFocus(true)
+    m.player.mode = "find"
+    onHosts()
+end sub
+
+sub onHosts()
+    if m.page <> "find" then return
+    m.list = []
+    hosts = m.player.hosts
+    if hosts <> invalid
+        for each id in hosts
+            m.list.Push({ name: hosts[id].name, address: hosts[id].address })
+        end for
+    end if
+    if m.row >= m.list.Count() then m.row = 0
+    title = "Looking for your computer"
+    help = "Start the program on your computer and choose to cast to a TV. Both have to be in the same network."
+    if m.list.Count() > 0
+        title = "Choose your computer"
+        help = "Press OK to connect."
+    end if
+    m.findTitle.text = title
+    m.findHelp.text = help
+    paintRows()
+    if m.linkcode <> "" and m.list.Count() = 1
+        m.code = m.linkcode
+        m.linkcode = ""
+        openCode("")
+        connect()
+    end if
+end sub
+
+sub paintRows()
+    ' At most five are visible; the list moves with the choice.
+    first = 0
+    if m.row > 4 then first = m.row - 4
+    for i = 0 to 4
+        b = m.rows[i]
+        at = first + i
+        b.back.visible = at < m.list.Count()
+        if b.back.visible
+            b.label.text = m.list[at].name
+            paint(b, at = m.row)
+        end if
+    end for
+end sub
+
+' ---- the code
+
+sub buildPad()
+    m.slots = []
+    group = m.top.findNode("slots")
+    for i = 0 to 3
+        m.slots.Push(tile(group, i * 170, 0, 150, 160, "font:LargeBoldSystemFont", "center"))
+    end for
+    m.cells = []
+    group = m.top.findNode("pad")
+    for i = 0 to m.letters.Count() - 1
+        w = 112
+        font = "font:MediumBoldSystemFont"
+        if i = 17 then font = "font:SmallestBoldSystemFont"
+        b = tile(group, (i mod 9) * 125, (i \ 9) * 125, w, 112, font, "center")
+        b.label.text = m.letters[i]
+        m.cells.Push(b)
+    end for
+end sub
+
+sub openCode(note as string)
+    m.page = "code"
+    m.find.visible = false
+    m.enter.visible = true
+    m.enterNote.text = note
+    m.enterName.text = m.list[m.row].name
+    m.top.setFocus(true)
+    paintCode()
+end sub
+
+sub paintCode()
+    for i = 0 to 3
+        b = m.slots[i]
+        b.label.text = Mid(m.code, i + 1, 1)
+        paint(b, false)
+        if i = Len(m.code) then b.back.color = "0x4A4C5AFF"
+    end for
+    for i = 0 to m.cells.Count() - 1
+        paint(m.cells[i], i = m.cell)
+    end for
+end sub
+
+sub connect()
+    m.page = "play"
+    m.find.visible = false
+    m.enter.visible = false
+    m.player.address = m.list[m.row].address
+    m.player.code = m.code
+    m.player.mode = "connect"
+    m.player.setFocus(true)
+end sub
+
+sub onState()
+    s = m.player.state
+    if m.page <> "play" then return
+    if s = "error"
+        m.code = ""
+        note = m.player.message
+        openCode(note)
+    else if s = "ended"
+        m.code = ""
+        openFind(m.player.message)
+    end if
+end sub
+
+sub onLink()
+    code = UCase(m.top.link.code)
+    if Len(code) <> 4 then return
+    m.linkcode = code
+    if m.page <> "find" then openFind("")
+    onHosts()
+end sub
+
+function onKeyEvent(key as string, press as boolean) as boolean
+    if not press then return false
+    if m.page = "find"
+        count = m.list.Count()
+        if key = "OK" and count > 0
+            m.code = m.linkcode
+            m.linkcode = ""
+            m.cell = 0
+            openCode("")
+            if m.code <> "" then connect()
+        else if key = "down" and m.row < count - 1
+            m.row = m.row + 1
+            paintRows()
+        else if key = "up" and m.row > 0
+            m.row = m.row - 1
+            paintRows()
+        else
+            return key <> "back"
+        end if
+        return true
+    end if
+    if m.page = "code"
+        if key = "back"
+            openFind("")
+        else if key = "left"
+            m.cell = (m.cell + 17) mod 18
+        else if key = "right"
+            m.cell = (m.cell + 1) mod 18
+        else if key = "up" or key = "down"
+            m.cell = (m.cell + 9) mod 18
+        else if key = "replay" or (key = "OK" and m.cell = 17)
+            if m.code <> "" then m.code = Left(m.code, Len(m.code) - 1)
+        else if key = "OK" and Len(m.code) < 4
+            m.enterNote.text = ""
+            m.code = m.code + m.letters[m.cell]
+        end if
+        if m.page = "code" then paintCode()
+        if m.page = "code" and Len(m.code) = 4 then connect()
+        return true
+    end if
+    return false
+end function

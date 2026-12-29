@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<component name="CastScene" extends="Scene">
+    <interface>
+        <field id="link" type="assocarray" alwaysNotify="true" onChange="onLink" />
+    </interface>
+    <script type="text/brightscript" uri="CastScene.bs" />
+    <children>
+        <Group id="find">
+            <Label translation="[96, 72]" width="1728" text="RokuCast" font="font:SmallBoldSystemFont" color="0xE86F3AFF" />
+            <Label id="findTitle" translation="[96, 128]" width="1728" font="font:LargeBoldSystemFont" color="0xF4F4F6FF" />
+            <Label id="findHelp" translation="[96, 212]" width="1500" height="120" wrap="true" font="font:SmallSystemFont" color="0xB9BAC4FF" />
+            <Group id="rows" translation="[96, 380]" />
+            <Label id="findNote" translation="[96, 930]" width="1728" height="96" wrap="true" font="font:SmallSystemFont" color="0xFFB59AFF" />
+        </Group>
+        <Group id="enter" visible="false">
+            <Label id="enterName" translation="[96, 72]" width="1728" font="font:SmallBoldSystemFont" color="0xE86F3AFF" />
+            <Label translation="[96, 128]" width="1728" text="Enter the code" font="font:LargeBoldSystemFont" color="0xF4F4F6FF" />
+            <Label translation="[96, 212]" width="1728" text="The computer shows four letters." font="font:SmallSystemFont" color="0xB9BAC4FF" />
+            <Group id="slots" translation="[630, 320]" />
+            <Group id="pad" translation="[402, 570]" />
+            <Label id="enterNote" translation="[210, 880]" width="1500" height="110" wrap="true" horizAlign="center" font="font:SmallSystemFont" color="0xFFB59AFF" />
+        </Group>
+        <RokuCastPlayer id="player" />
+        <Timer id="shown" duration="0.05" />
+    </children>
+</component>

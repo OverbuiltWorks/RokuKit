@@ -132,6 +132,32 @@ public sealed class SimRunResultDto
     [JsonPropertyName("steps")] public List<SimStepTraceDto> Steps { get; set; } = [];
     [JsonPropertyName("screenText")] public List<string> ScreenText { get; set; } = [];
     [JsonPropertyName("finalState")] public SimScreenStateDto FinalState { get; set; } = new();
+    [JsonPropertyName("engine")] public string Engine { get; set; } = string.Empty;
+    [JsonPropertyName("contactSheets")] public List<string> ContactSheets { get; set; } = [];
+    [JsonPropertyName("problems")] public List<string> Problems { get; set; } = [];
+    [JsonPropertyName("layout")] public List<string> Layout { get; set; } = [];
+    [JsonPropertyName("durationMs")] public long DurationMs { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+}
+
+public sealed class PartyStepDto
+{
+    [JsonPropertyName("index")] public int Index { get; set; }
+    [JsonPropertyName("do")] public string Action { get; set; } = string.Empty;
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("detail")] public string Detail { get; set; } = string.Empty;
+    [JsonPropertyName("ms")] public long Ms { get; set; }
+}
+
+public sealed class PartyRunResultDto
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("code")] public string Code { get; set; } = string.Empty;
+    [JsonPropertyName("steps")] public List<PartyStepDto> Steps { get; set; } = [];
+    [JsonPropertyName("frames")] public List<string> Frames { get; set; } = [];
+    [JsonPropertyName("sheets")] public List<string> Sheets { get; set; } = [];
+    [JsonPropertyName("problems")] public List<string> Problems { get; set; } = [];
+    [JsonPropertyName("layout")] public List<string> Layout { get; set; } = [];
     [JsonPropertyName("durationMs")] public long DurationMs { get; set; }
     [JsonPropertyName("error")] public string? Error { get; set; }
 }

@@ -1,0 +1,25 @@
+' Drives the scene in components/ for tests/live.mjs. What to do comes in the launch arguments.
+sub Main(args as dynamic)
+    screen = CreateObject("roSGScreen")
+    port = CreateObject("roMessagePort")
+    screen.SetMessagePort(port)
+    scene = screen.CreateScene("Probe")
+    screen.Show()
+    scene.observeField("said", port)
+    if args.mode <> invalid then scene.mode = args.mode
+    if args.mode = "loop"
+        while true
+        end while
+    end if
+    nothing = invalid
+    if args.mode = "crash" then print nothing.thing
+    while true
+        msg = wait(0, port)
+        if type(msg) = "roSGScreenEvent"
+            print "closed"
+            return
+        else if type(msg) = "roSGNodeEvent"
+            print "main heard " + msg.getField() + " " + msg.getData()
+        end if
+    end while
+end sub

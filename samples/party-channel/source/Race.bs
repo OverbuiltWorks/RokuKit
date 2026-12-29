@@ -1,0 +1,58 @@
+' The game's rules, apart from any screen, so that unit tests can play them.
+function raceNew() as object
+    return { players: [], phase: "lobby", view: 0, votes: {} }
+end function
+
+function raceFind(race as object, key as string) as object
+    for each p in race.players
+        if p.key = key then return p
+    end for
+    return invalid
+end function
+
+' The same key is the same person coming back.
+function raceJoin(race as object, id as integer, name as string, key as string) as object
+    p = raceFind(race, key)
+    if p = invalid
+        if race.players.Count() >= 8 then return invalid
+        p = { key: key, name: name, score: 0, votes: 0, here: true, id: id }
+        race.players.Push(p)
+    end if
+    p.id = id
+    p.here = true
+    return p
+end function
+
+function raceById(race as object, id as integer) as object
+    for each p in race.players
+        if p.id = id then return p
+    end for
+    return invalid
+end function
+
+function raceTap(race as object, id as integer) as boolean
+    p = raceById(race, id)
+    if race.phase <> "race" or p = invalid then return false
+    if p.score >= 40 then return false
+    p.score = p.score + 1
+    return true
+end function
+
+function raceVote(race as object, id as integer, choice as dynamic) as boolean
+    if race.phase <> "vote" or not rkIsNumber(choice) then return false
+    voter = raceById(race, id)
+    choice = Int(choice)
+    if voter = invalid or choice < 0 or choice >= race.players.Count() then return false
+    if race.votes[voter.key] <> invalid then return false
+    race.votes[voter.key] = choice
+    race.players[choice].votes = race.players[choice].votes + 1
+    return true
+end function
+
+function raceLeader(race as object) as object
+    best = invalid
+    for each p in race.players
+        if best = invalid or p.score > best.score then best = p
+    end for
+    return best
+end function

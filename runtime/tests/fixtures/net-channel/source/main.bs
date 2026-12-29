@@ -1,0 +1,80 @@
+' Exercises sdk/rokukit-net.bs from a plain Main, for tests/live.mjs. What to do comes in the launch arguments.
+sub Main(args as dynamic)
+    port = CreateObject("roMessagePort")
+    if args.mode = "ws" then runTalk(port, args)
+    if args.mode = "http" then runAsk(port, args)
+    if args.mode = "find" then runFind(port, args)
+    print "done"
+end sub
+
+sub runTalk(port as object, args as object)
+    ws = new RkWebSocket(port)
+    print "opened " + ws.open(args.url).ToStr()
+    while true
+        msg = wait(200, port)
+        events = []
+        if msg <> invalid then events = ws.handle(msg)
+        events.Append(ws.tick())
+        for each e in events
+            if e.kind = "open"
+                print "ws open"
+                ws.sendText("hello " + Chr(34) + "TV" + Chr(34))
+            else if e.kind = "text"
+                if Len(e.text) > 100
+                    print "ws long " + Len(e.text).ToStr() + " " + Right(e.text, 3)
+                    ws.sendText(e.text)
+                else
+                    print "ws text " + e.text
+                end if
+                if e.text = "bye" then ws.close(1000)
+                if e.text = "bye" then return
+            else if e.kind = "bytes"
+                print "ws bytes " + e.bytes.Count().ToStr()
+                ws.sendBytes(e.bytes)
+            else if e.kind = "closed"
+                print "ws closed " + e.code.ToStr() + " " + e.why
+                return
+            end if
+        end for
+    end while
+end sub
+
+sub runAsk(port as object, args as object)
+    http = new RkHttp(port)
+    http.get(args.url + "/hello", "hello")
+    http.postJson(args.url + "/echo", { text: "say " + Chr(34) + "hi" + Chr(34) + " \ " + Chr(10), n: 5 }, "echo")
+    http.get(args.url + "/slow", "slow", { timeoutms: 700 })
+    http.get("http://example.com/", "outside")
+    http.get("https://api.example.com/hello", "mapped")
+    left = 5
+    while left > 0
+        msg = wait(100, port)
+        results = http.tick()
+        if msg <> invalid
+            r = http.handle(msg)
+            if r <> invalid then results.Push(r)
+        end if
+        for each r in results
+            left = left - 1
+            print r.tag + " " + r.ok.ToStr() + " " + r.status.ToStr() + " " + rkText(r.json.text, 60).Trim()
+        end for
+    end while
+end sub
+
+sub runFind(port as object, args as object)
+    d = new RkDiscovery(port, "testcast", Val(args.port, 10))
+    d.start()
+    for i = 1 to 60
+        msg = wait(100, port)
+        if msg <> invalid
+            h = d.handle(msg)
+            if h <> invalid
+                print "found " + h.name + " " + h.address + ":" + h.port.ToStr()
+                d.stop()
+                return
+            end if
+        end if
+        d.tick()
+    end for
+    print "nobody"
+end sub

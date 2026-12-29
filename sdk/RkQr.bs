@@ -1,0 +1,34 @@
+' RokuKit (MIT). Draws rkQr() with one rectangle for each run of dark cells.
+sub rkQrDraw()
+    m.top.removeChildrenIndex(m.top.getChildCount(), 0)
+    m.top.side = 0
+    if m.top.text = "" or m.top.module < 1 then return
+    qr = rkQr(m.top.text)
+    if qr = invalid then return
+    u = m.top.module
+    side = (qr.size + 8) * u
+    back = m.top.createChild("Rectangle")
+    back.width = side
+    back.height = side
+    back.color = m.top.light
+    for y = 0 to qr.size - 1
+        x = 0
+        while x < qr.size
+            start = x
+            while x < qr.size and qr.cells[y * qr.size + x] = 1
+                x = x + 1
+                if x = qr.size then exit while
+            end while
+            if x > start
+                r = m.top.createChild("Rectangle")
+                r.color = m.top.dark
+                r.translation = [(start + 4) * u, (y + 4) * u]
+                r.width = (x - start) * u
+                r.height = u
+            else
+                x = x + 1
+            end if
+        end while
+    end for
+    m.top.side = side
+end sub

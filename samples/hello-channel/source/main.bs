@@ -1,4 +1,4 @@
-' Main channel entry point with Roku deep-linking support.
+' Main channel entry point with Roku deep-linking support, at launch and while the channel runs.
 
 sub Main(args as dynamic)
     screen = CreateObject("roSGScreen")
@@ -8,11 +8,10 @@ sub Main(args as dynamic)
     scene = screen.CreateScene("MainScene")
     screen.Show()
 
-    deepLink = resolveDeepLink(args)
-    if deepLink.handled
-        scene.SetField("deepLinkContentId", deepLink.contentId)
-        scene.SetField("deepLinkMediaType", deepLink.mediaType)
-    end if
+    openDeepLink(scene, args)
+
+    input = CreateObject("roInput")
+    input.SetMessagePort(port)
 
     while true
         msg = wait(0, port)
@@ -21,6 +20,17 @@ sub Main(args as dynamic)
             if msg.IsScreenClosed()
                 return
             end if
+        else if msgType = "roInputEvent"
+            if msg.IsInput()
+                openDeepLink(scene, msg.GetInfo())
+            end if
         end if
     end while
+end sub
+
+sub openDeepLink(scene as object, args as dynamic)
+    deepLink = resolveDeepLink(args)
+    if deepLink.handled
+        scene.deepLink = { contentid: deepLink.contentId, mediatype: deepLink.mediaType }
+    end if
 end sub

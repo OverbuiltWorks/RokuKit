@@ -1,0 +1,14 @@
+' Prints the pattern for the text in the launch arguments, for tests/live.mjs.
+sub Main(args as dynamic)
+    t = CreateObject("roTimespan")
+    qr = rkQr(args.text)
+    if qr = invalid
+        print "none"
+        return
+    end if
+    out = ""
+    for each c in qr.cells
+        out = out + c.ToStr()
+    end for
+    print "QR " + qr.size.ToStr() + " " + out
+end sub

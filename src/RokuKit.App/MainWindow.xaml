@@ -47,7 +47,7 @@
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <TextBlock Text="RokuKit" FontSize="16" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" />
                             <Border Background="{StaticResource AccentSoftBrush}" CornerRadius="4" Padding="5,1" Margin="7,0,0,0" VerticalAlignment="Center">
-                                <TextBlock Text="v0.1.0" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" />
+                                <TextBlock Text="v0.2.0" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" />
                             </Border>
                         </StackPanel>
                         <TextBlock Text="Local Roku Studio" FontSize="11" Foreground="{StaticResource TextMutedBrush}" />
@@ -171,11 +171,13 @@
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0">
                                 <TextBlock Text="Live SceneGraph Viewport" FontSize="17" FontWeight="SemiBold" />
-                                <TextBlock x:Name="SimTelemetryText" Text="1280x720  |  Ready" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Margin="0,2,0,0" />
+                                <TextBlock x:Name="SimTelemetryText" Text="1920x1080  |  Ready" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Margin="0,2,0,0" />
                             </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                                 <Button x:Name="ResetSimBtn" Content="Reset Sim" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,0" Click="ResetSimBtn_Click" />
-                                <Button x:Name="DeepLinkSimBtn" Content="Test Deep Link" Style="{StaticResource SecondaryButtonStyle}" Click="DeepLinkSimBtn_Click" />
+                                <Button x:Name="DeepLinkSimBtn" Content="Test Deep Link" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,0" Click="DeepLinkSimBtn_Click" />
+                                <Button x:Name="ContactSheetBtn" Content="Contact Sheet" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,0" Click="ContactSheetBtn_Click" ToolTip="One page with the screen after each key you pressed" />
+                                <Button x:Name="PartyTestBtn" Content="Party Test" Style="{StaticResource SecondaryButtonStyle}" Click="PartyTestBtn_Click" ToolTip="Plays the channel with virtual phones, as tests/party.json says" />
                             </StackPanel>
                         </Grid>
 
@@ -221,7 +223,7 @@
                         <DockPanel>
                             <StackPanel DockPanel.Dock="Top" Margin="0,0,0,14">
                                 <TextBlock Text="Roku Remote" FontSize="15" FontWeight="SemiBold" />
-                                <TextBlock Text="Drives local BrightScript state &amp; re-renders frame" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                <TextBlock Text="Drives the running channel and draws its real scene" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
                             </StackPanel>
 
                             <StackPanel DockPanel.Dock="Bottom" Margin="0,14,0,0">

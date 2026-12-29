@@ -1,0 +1,831 @@
+' RokuKit network SDK (MIT). Copy this file into source/ of your channel, or run: rokukit sdk <projectDir>
+'
+' HTTP with JSON, a long-poll room host, WebSocket (RFC 6455) over roStreamSocket, and finding other devices on the LAN.
+' Everything works on one roMessagePort and never blocks: hand each message to handle(), call tick() a few times a second.
+'
+' Use it in Main or in a Task. Sockets and roUrlTransfer do not work on the SceneGraph render thread.
+' All keys that travel are lower case: BrightScript stores { myKey: 1 } as "mykey", while ParseJson keeps the case it reads.
+
+' ---- small helpers
+
+function rkIsText(v as dynamic) as boolean
+    t = type(v)
+    return t = "String" or t = "roString"
+end function
+
+function rkIsMap(v as dynamic) as boolean
+    return type(v) = "roAssociativeArray"
+end function
+
+function rkIsList(v as dynamic) as boolean
+    return type(v) = "roArray"
+end function
+
+function rkIsNumber(v as dynamic) as boolean
+    t = type(v)
+    return t = "Integer" or t = "roInt" or t = "roInteger" or t = "Float" or t = "roFloat" or t = "Double" or t = "roDouble" or t = "LongInteger" or t = "roLongInteger"
+end function
+
+' A text from something that came over the network, never longer than max. Anything else gives the fallback.
+function rkText(v as dynamic, max as integer, fallback = "" as string) as string
+    if not rkIsText(v) then return fallback
+    if Len(v) > max then return Left(v, max)
+    return v
+end function
+
+function rkNumber(v as dynamic, fallback = 0 as dynamic) as dynamic
+    if rkIsNumber(v) then return v
+    return fallback
+end function
+
+' Parses JSON and gives an empty map for anything that is not an object.
+function rkParse(text as dynamic) as object
+    if rkIsText(text) and Len(text) > 0
+        v = ParseJson(text)
+        if rkIsMap(v) then return v
+    end if
+    return {}
+end function
+
+' Splits ws://host:port/path. Invalid when it is not an address this file can open.
+function rkSplitUrl(url as string) as object
+    at = Instr(1, url, "://")
+    if at = 0 then return invalid
+    scheme = LCase(Left(url, at - 1))
+    rest = Mid(url, at + 3)
+    path = "/"
+    slash = Instr(1, rest, "/")
+    if slash > 0
+        path = Mid(rest, slash)
+        rest = Left(rest, slash - 1)
+    end if
+    port = 80
+    if scheme = "https" or scheme = "wss" then port = 443
+    colon = Instr(1, rest, ":")
+    if colon > 0
+        port = Val(Mid(rest, colon + 1), 10)
+        rest = Left(rest, colon - 1)
+    end if
+    if rest = "" or port < 1 or port > 65535 then return invalid
+    return { scheme: scheme, host: rest, port: port, path: path }
+end function
+
+' ---- HTTP and JSON
+
+' Any number of requests at once on one port. Results: { tag, ok, status, reason, text, json }.
+class RkHttp
+    private port as object
+    private jobs = {}
+    private spare = []
+    private clock as object
+
+    sub new(port as object)
+        m.port = port
+        m.clock = CreateObject("roTimespan")
+    end sub
+
+    ' opts: { headers: {}, timeoutms: 15000 }
+    function get(url as string, tag as string, opts = invalid as dynamic) as boolean
+        return m.start("GET", url, "", tag, opts)
+    end function
+
+    function postJson(url as string, body as object, tag as string, opts = invalid as dynamic) as boolean
+        return m.start("POST", url, FormatJson(body), tag, opts)
+    end function
+
+    private function start(method as string, url as string, body as string, tag as string, opts as dynamic) as boolean
+        t = m.spare.Pop()
+        if t = invalid
+            t = CreateObject("roUrlTransfer")
+            if t = invalid then return false
+            t.SetMessagePort(m.port)
+            t.SetCertificatesFile("common:/certs/ca-bundle.crt")
+            t.RetainBodyOnError(true)
+            t.EnableEncodings(true)
+        end if
+        limit = 15000
+        headers = { "Accept": "application/json" }
+        if method = "POST" then headers["Content-Type"] = "application/json"
+        if rkIsMap(opts)
+            limit = rkNumber(opts.timeoutms, limit)
+            if rkIsMap(opts.headers) then headers.Append(opts.headers)
+        end if
+        t.SetUrl(url)
+        t.SetRequest(method)
+        t.SetHeaders(headers)
+        if method = "POST"
+            going = t.AsyncPostFromString(body)
+        else
+            going = t.AsyncGetToString()
+        end if
+        if not going then return false
+        ' The job keeps the transfer alive: a request ends when nothing refers to its object any more.
+        m.jobs[t.GetIdentity().ToStr()] = { transfer: t, tag: tag, until: m.clock.TotalMilliseconds() + limit }
+        return true
+    end function
+
+    ' The result, or invalid when the message was not for this object.
+    function handle(msg as dynamic) as object
+        if type(msg) <> "roUrlEvent" then return invalid
+        if msg.GetInt() <> 1 then return invalid
+        id = msg.GetSourceIdentity().ToStr()
+        job = m.jobs[id]
+        if job = invalid then return invalid
+        m.jobs.Delete(id)
+        if m.spare.Count() < 4 then m.spare.Push(job.transfer)
+        status = msg.GetResponseCode()
+        text = msg.GetString()
+        return { tag: job.tag, ok: status >= 200 and status < 300, status: status, reason: msg.GetFailureReason(), text: text, json: rkParse(text) }
+    end function
+
+    ' Results of requests that took too long.
+    function tick() as object
+        late = []
+        now = m.clock.TotalMilliseconds()
+        for each id in m.jobs.Keys()
+            job = m.jobs[id]
+            if now > job.until
+                job.transfer.AsyncCancel()
+                m.jobs.Delete(id)
+                late.Push({ tag: job.tag, ok: false, status: -28, reason: "timeout", text: "", json: {} })
+            end if
+        end for
+        return late
+    end function
+
+    function busy(tag as string) as boolean
+        for each id in m.jobs.Keys()
+            if m.jobs[id].tag = tag then return true
+        end for
+        return false
+    end function
+
+    sub cancelAll()
+        for each id in m.jobs.Keys()
+            m.jobs[id].transfer.AsyncCancel()
+        end for
+        m.jobs = {}
+    end sub
+end class
+
+' ---- a room on a relay, for phones (docs/PARTY-PROTOCOL.md)
+
+' Opens a room, keeps one long poll running for what phones say, and sends what they should see.
+' handle() and tick() give a list of events:
+'   { kind: "ready", code, join }        the room is open (again)
+'   { kind: "join", id, name, key }      a phone came in, or came back with the same id
+'   { kind: "left", id }                 its connection is gone; it may come back
+'   { kind: "msg", id, d }               what it said
+'   { kind: "offline" } / { kind: "online" }
+'   { kind: "refused", why }             the relay will not open a room; tick() goes on trying
+class RkRoomHost
+    code = "" as string
+    join = "" as string
+    online = false as boolean
+
+    private http as object
+    private relay as string
+    private app as string
+    private token = "" as string
+    private clock as object
+    private after = 0 as integer
+    private out = []
+    private latest = {}
+    private latestorder = []
+    private stage = "closed" as string
+    private failures = 0 as integer
+    private nextat = 0 as integer
+    private epoch = "" as string
+    private lastsend = 0 as integer
+
+    ' saved: { code, token } of an earlier run, to get the same room back within two minutes.
+    sub new(port as object, relay as string, app as string, saved = invalid as dynamic)
+        m.http = new RkHttp(port)
+        m.relay = relay
+        m.app = app
+        m.clock = CreateObject("roTimespan")
+        if rkIsMap(saved)
+            m.code = rkText(saved.code, 12)
+            m.token = rkText(saved.token, 80)
+        end if
+    end sub
+
+    sub open()
+        m.stage = "opening"
+        m.nextat = 0
+    end sub
+
+    ' What to keep, for new() after a restart. Holds the secret that proves this device is the host.
+    function saved() as object
+        return { code: m.code, token: m.token }
+    end function
+
+    ' id: a phone's, or 0 for everybody.
+    sub send(id as integer, d as object)
+        m.out.Push({ id: id, d: d })
+        if m.out.Count() > 400 then m.out.Shift()
+    end sub
+
+    ' Like send, for things of which only the newest counts, such as what a phone should show.
+    sub show(id as integer, d as object)
+        key = id.ToStr()
+        if m.latest[key] = invalid then m.latestorder.Push(key)
+        m.latest[key] = d
+    end sub
+
+    sub kick(id as integer)
+        m.out.Push({ id: id, kick: true })
+    end sub
+
+    function handle(msg as dynamic) as object
+        r = m.http.handle(msg)
+        if r = invalid then return []
+        return m.result(r)
+    end function
+
+    function tick() as object
+        events = []
+        for each r in m.http.tick()
+            events.Append(m.result(r))
+        end for
+        if m.stage = "closed" then return events
+        now = m.clock.TotalMilliseconds()
+        if now < m.nextat then return events
+        if m.stage = "opening"
+            if not m.http.busy("open")
+                body = { v: 1, app: m.app }
+                if m.token <> ""
+                    body.code = m.code
+                    body.token = m.token
+                end if
+                m.http.postJson(m.relay + "/api/tv/room", body, "open")
+            end if
+            return events
+        end if
+        head = { headers: { "x-room-token": m.token }, timeoutms: 40000 }
+        if not m.http.busy("poll") then m.http.get(m.relay + "/api/tv/" + m.code + "/poll?after=" + m.after.ToStr() + "&epoch=" + m.epoch, "poll", head)
+        ' A few times a second at most, however much there is to say: every request costs the relay something.
+        if now - m.lastsend >= 120 and not m.http.busy("send") and (m.out.Count() > 0 or m.latestorder.Count() > 0)
+            parts = []
+            while m.out.Count() > 0 and parts.Count() < 60
+                parts.Push(m.out.Shift())
+            end while
+            while m.latestorder.Count() > 0 and parts.Count() < 60
+                key = m.latestorder.Shift()
+                parts.Push({ id: Val(key, 10), d: m.latest[key], keep: true })
+                m.latest.Delete(key)
+            end while
+            m.lastsend = now
+            m.sending = parts
+            m.http.postJson(m.relay + "/api/tv/" + m.code + "/send", { out: parts }, "send", { headers: { "x-room-token": m.token } })
+        end if
+        return events
+    end function
+
+    private sending = invalid as dynamic
+
+    ' Tells the phones that the room is over.
+    sub close()
+        if m.token <> "" and m.stage <> "closed" then m.http.postJson(m.relay + "/api/tv/" + m.code + "/end", {}, "end", { headers: { "x-room-token": m.token }, timeoutms: 3000 })
+        m.stage = "closed"
+        m.online = false
+    end sub
+
+    private function result(r as object) as object
+        events = []
+        if m.stage = "closed" or r.tag = "end" then return events
+        now = m.clock.TotalMilliseconds()
+        if r.tag = "open"
+            code = rkText(r.json.code, 12)
+            token = rkText(r.json.token, 80)
+            if r.ok and code <> "" and token <> ""
+                m.code = code
+                m.token = token
+                m.join = rkText(r.json.join, 200)
+                m.stage = "open"
+                m.after = 0
+                m.epoch = ""
+                m.failures = 0
+                m.nextat = 0
+                m.online = true
+                events.Push({ kind: "ready", code: code, join: m.join })
+                events.Push({ kind: "online" })
+            else
+                if r.status >= 400 and r.status <> 429 and r.status < 500
+                    events.Push({ kind: "refused", why: r.status.ToStr() })
+                else if m.failures = 0
+                    events.Push({ kind: "offline" })
+                end if
+                m.backOff(now)
+            end if
+            return events
+        end if
+        if r.status = 404 or r.status = 401
+            ' The relay does not know this room any more. Ask for it again; phones that are still there come back by themselves.
+            m.stage = "opening"
+            return events
+        end if
+        if not r.ok
+            if m.online
+                m.online = false
+                events.Push({ kind: "offline" })
+            end if
+            if r.tag = "send" and m.sending <> invalid
+                ' Not delivered. What is newer goes first, so only fill in what nothing newer replaced.
+                for each p in m.sending
+                    if p.keep = true
+                        key = p.id.ToStr()
+                        if m.latest[key] = invalid
+                            m.latestorder.Push(key)
+                            m.latest[key] = p.d
+                        end if
+                    else if m.out.Count() < 400
+                        m.out.Push(p)
+                    end if
+                end for
+                m.sending = invalid
+            end if
+            m.backOff(now)
+            return events
+        end if
+        if not m.online
+            m.online = true
+            events.Push({ kind: "online" })
+        end if
+        m.failures = 0
+        if r.tag = "poll"
+            epoch = rkText(r.json.epoch, 40)
+            if m.epoch <> "" and epoch <> m.epoch
+                ' The relay started afresh and lost what it had not delivered: everybody needs their screen again.
+                events.Push({ kind: "ready", code: m.code, join: m.join })
+                m.after = 0
+            end if
+            m.epoch = epoch
+            if rkIsList(r.json.events)
+                for each e in r.json.events
+                    if rkIsMap(e) and rkIsNumber(e.n) and rkIsNumber(e.id)
+                        n = Int(e.n)
+                        if n > m.after
+                            m.after = n
+                            what = rkText(e.t, 8)
+                            if what = "join"
+                                events.Push({ kind: "join", id: Int(e.id), name: rkText(e.name, 24), key: rkText(e.key, 40) })
+                            else if what = "left"
+                                events.Push({ kind: "left", id: Int(e.id) })
+                            else if what = "msg" and rkIsMap(e.d)
+                                events.Push({ kind: "msg", id: Int(e.id), d: e.d })
+                            end if
+                        end if
+                    end if
+                end for
+            end if
+        end if
+        return events
+    end function
+
+    private sub backOff(now as integer)
+        m.failures = m.failures + 1
+        pause = 500 * m.failures
+        if pause > 5000 then pause = 5000
+        m.nextat = now + pause
+    end sub
+end class
+
+' ---- WebSocket (RFC 6455)
+
+' Client over a plain TCP socket: ws:// addresses on the LAN. roStreamSocket has no TLS, so wss:// is refused.
+' handle() and tick() give a list of events:
+'   { kind: "open" }, { kind: "text", text }, { kind: "bytes", bytes }, { kind: "closed", code, why }
+class RkWebSocket
+    state = "closed" as string
+    private port as object
+    private sock = invalid as dynamic
+    private id = -1 as integer
+    private clock as object
+    private url = invalid as dynamic
+    private accept = "" as string
+    private headers = {}
+    private inbox as object
+    private message as object
+    private messagekind = 0 as integer
+    private outbox = []
+    private outat = 0 as integer
+    private deadline = 0 as integer
+    private pingat = 0 as integer
+    private waiting = false as boolean
+    private maxbytes = 1048576 as integer
+
+    sub new(port as object)
+        m.port = port
+        m.clock = CreateObject("roTimespan")
+        m.inbox = CreateObject("roByteArray")
+        m.message = CreateObject("roByteArray")
+    end sub
+
+    function open(url as string, headers = {} as object) as boolean
+        m.drop()
+        parts = rkSplitUrl(url)
+        if parts = invalid then return false
+        if parts.scheme <> "ws" then return false
+        m.url = parts
+        m.headers = headers
+        address = CreateObject("roSocketAddress")
+        address.SetHostName(parts.host)
+        address.SetPort(parts.port)
+        if not address.IsAddressValid() then return false
+        m.sock = CreateObject("roStreamSocket")
+        if m.sock = invalid then return false
+        m.sock.SetMessagePort(m.port)
+        m.sock.SetSendToAddress(address)
+        m.sock.NotifyReadable(true)
+        m.sock.NotifyWritable(true)
+        m.id = m.sock.GetID()
+        m.state = "connecting"
+        m.deadline = m.clock.TotalMilliseconds() + 8000
+        m.sock.Connect()
+        return true
+    end function
+
+    function sendText(text as string) as boolean
+        b = CreateObject("roByteArray")
+        b.FromAsciiString(text)
+        return m.frame(1, b)
+    end function
+
+    function sendBytes(b as object) as boolean
+        return m.frame(2, b)
+    end function
+
+    sub close(code = 1000 as integer)
+        if m.state = "open"
+            b = CreateObject("roByteArray")
+            b.Push((code \ 256) mod 256)
+            b.Push(code mod 256)
+            m.frame(8, b)
+        end if
+        m.drop()
+    end sub
+
+    function handle(msg as dynamic) as object
+        if type(msg) <> "roSocketEvent" or m.sock = invalid then return []
+        if msg.GetSocketID() <> m.id then return []
+        return m.work()
+    end function
+
+    function tick() as object
+        if m.sock = invalid then return []
+        now = m.clock.TotalMilliseconds()
+        if m.state <> "open" and now > m.deadline then return m.fail(1006, "no answer")
+        if m.state = "open" and now > m.pingat
+            if m.waiting then return m.fail(1006, "connection lost")
+            m.waiting = true
+            m.pingat = now + 10000
+            m.frame(9, CreateObject("roByteArray"))
+        end if
+        return m.work()
+    end function
+
+    private function work() as object
+        events = []
+        if m.state = "connecting"
+            if m.sock.IsWritable() and m.sock.IsConnected()
+                m.greet()
+            else if m.sock.IsException()
+                return m.fail(1006, "refused")
+            end if
+        end if
+        m.flush()
+        ended = false
+        while m.sock <> invalid and m.sock.IsReadable()
+            room = m.sock.GetCountRcvBuf()
+            if room < 1 then room = 2048
+            if room > 16384 then room = 16384
+            piece = CreateObject("roByteArray")
+            piece[room - 1] = 0
+            got = m.sock.Receive(piece, 0, room)
+            if got > 0
+                m.inbox.Append(piece.Slice(0, got))
+                if m.inbox.Count() > m.maxbytes + 65536 then return m.fail(1009, "too big")
+            else
+                ended = got = 0
+                exit while
+            end if
+        end while
+        if m.state = "greeting"
+            events.Append(m.welcome())
+        end if
+        if m.state = "open" then events.Append(m.read())
+        if ended and m.sock <> invalid then events.Append(m.fail(1006, "connection lost"))
+        return events
+    end function
+
+    private sub greet()
+        nonce = CreateObject("roByteArray")
+        for i = 1 to 16
+            nonce.Push(Rnd(256) - 1)
+        end for
+        key = nonce.ToBase64String()
+        mix = CreateObject("roByteArray")
+        mix.FromAsciiString(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        digest = CreateObject("roEVPDigest")
+        digest.Setup("sha1")
+        sum = CreateObject("roByteArray")
+        sum.FromHexString(digest.Process(mix))
+        m.accept = sum.ToBase64String()
+        nl = Chr(13) + Chr(10)
+        ask = "GET " + m.url.path + " HTTP/1.1" + nl + "Host: " + m.url.host + ":" + m.url.port.ToStr() + nl
+        ask = ask + "Upgrade: websocket" + nl + "Connection: Upgrade" + nl + "Sec-WebSocket-Version: 13" + nl + "Sec-WebSocket-Key: " + key + nl
+        for each name in m.headers
+            ask = ask + name + ": " + m.headers[name] + nl
+        end for
+        b = CreateObject("roByteArray")
+        b.FromAsciiString(ask + nl)
+        m.outbox.Push(b)
+        m.state = "greeting"
+        m.flush()
+    end sub
+
+    private function welcome() as object
+        ' The end of the answer: CR LF CR LF.
+        size = m.inbox.Count()
+        cut = -1
+        for i = 3 to size - 1
+            if m.inbox[i] = 10 and m.inbox[i - 1] = 13 and m.inbox[i - 2] = 10 and m.inbox[i - 3] = 13
+                cut = i + 1
+                exit for
+            end if
+        end for
+        if cut < 0
+            if size > 16384 then return m.fail(1002, "answer too long")
+            return []
+        end if
+        head = m.inbox.Slice(0, cut).ToAsciiString()
+        lines = head.Split(Chr(13) + Chr(10))
+        good = false
+        for each line in lines
+            colon = Instr(1, line, ":")
+            if colon > 0
+                if LCase(Left(line, colon - 1)) = "sec-websocket-accept" then good = Mid(line, colon + 1).Trim() = m.accept
+            end if
+        end for
+        if Instr(1, lines[0], " 101") = 0 or not good then return m.fail(1002, "refused: " + Left(lines[0], 60))
+        m.inbox = m.inbox.Slice(cut, size)
+        m.state = "open"
+        m.waiting = false
+        m.pingat = m.clock.TotalMilliseconds() + 10000
+        return [{ kind: "open" }]
+    end function
+
+    private function read() as object
+        events = []
+        at = 0
+        while m.state = "open"
+            size = m.inbox.Count() - at
+            if size < 2 then exit while
+            first = m.inbox[at]
+            second = m.inbox[at + 1]
+            length = second mod 128
+            head = 2
+            if (first mod 16) >= 8 and length > 125 then return m.failWith(events, 1002, "broken control frame")
+            if second >= 128 then return m.failWith(events, 1002, "masked frame from a server")
+            if (first \ 16) mod 8 <> 0 then return m.failWith(events, 1002, "unknown extension")
+            if length = 126
+                if size < 4 then exit while
+                length = m.inbox[at + 2] * 256 + m.inbox[at + 3]
+                head = 4
+            else if length = 127
+                if size < 10 then exit while
+                if m.inbox[at + 2] + m.inbox[at + 3] + m.inbox[at + 4] + m.inbox[at + 5] > 0 or m.inbox[at + 6] > 63 then return m.failWith(events, 1009, "too big")
+                length = ((m.inbox[at + 6] * 256 + m.inbox[at + 7]) * 256 + m.inbox[at + 8]) * 256 + m.inbox[at + 9]
+                head = 10
+            end if
+            if length > m.maxbytes then return m.failWith(events, 1009, "too big")
+            if size < head + length then exit while
+            what = first mod 16
+            last = first >= 128
+            body = m.inbox.Slice(at + head, at + head + length)
+            at = at + head + length
+            m.waiting = false
+            m.pingat = m.clock.TotalMilliseconds() + 10000
+            if what >= 8
+                if not last then return m.failWith(events, 1002, "broken control frame")
+                if what = 9
+                    m.frame(10, body)
+                else if what = 8
+                    code = 1005
+                    if length >= 2 then code = body[0] * 256 + body[1]
+                    m.frame(8, body)
+                    return m.failWith(events, code, "closed by the other side")
+                end if
+            else
+                if what > 2 then return m.failWith(events, 1002, "unknown frame")
+                if what > 0
+                    if m.messagekind > 0 then return m.failWith(events, 1002, "message inside a message")
+                    m.messagekind = what
+                    m.message = body
+                else
+                    if m.messagekind = 0 then return m.failWith(events, 1002, "continues nothing")
+                    m.message.Append(body)
+                    if m.message.Count() > m.maxbytes then return m.failWith(events, 1009, "too big")
+                end if
+                if last
+                    if m.messagekind = 1
+                        events.Push({ kind: "text", text: m.message.ToAsciiString() })
+                    else
+                        events.Push({ kind: "bytes", bytes: m.message })
+                    end if
+                    m.messagekind = 0
+                    m.message = CreateObject("roByteArray")
+                end if
+            end if
+        end while
+        if at > 0 and m.sock <> invalid then m.inbox = m.inbox.Slice(at, m.inbox.Count())
+        return events
+    end function
+
+    ' Frames from a client are always masked.
+    private function frame(what as integer, body as object) as boolean
+        if m.state <> "open" then return false
+        length = body.Count()
+        if length > m.maxbytes then return false
+        b = CreateObject("roByteArray")
+        b.Push(128 + what)
+        if length < 126
+            b.Push(128 + length)
+        else if length < 65536
+            b.Push(254)
+            b.Push(length \ 256)
+            b.Push(length mod 256)
+        else
+            b.Push(255)
+            for i = 1 to 4
+                b.Push(0)
+            end for
+            b.Push((length \ 16777216) mod 256)
+            b.Push((length \ 65536) mod 256)
+            b.Push((length \ 256) mod 256)
+            b.Push(length mod 256)
+        end if
+        mask = [Rnd(256) - 1, Rnd(256) - 1, Rnd(256) - 1, Rnd(256) - 1]
+        for i = 0 to 3
+            b.Push(mask[i])
+        end for
+        i = 0
+        for each v in body
+            k = mask[i mod 4]
+            ' a xor b, which BrightScript does not have as an operator
+            b.Push((v or k) - (v and k))
+            i = i + 1
+        end for
+        m.outbox.Push(b)
+        m.flush()
+        return true
+    end function
+
+    private sub flush()
+        while m.sock <> invalid and m.outbox.Count() > 0 and m.state <> "connecting"
+            b = m.outbox[0]
+            sent = m.sock.Send(b, m.outat, b.Count() - m.outat)
+            if sent <= 0 then exit while
+            m.outat = m.outat + sent
+            if m.outat < b.Count() then exit while
+            m.outbox.Shift()
+            m.outat = 0
+        end while
+    end sub
+
+    private function failWith(events as object, code as integer, why as string) as object
+        events.Append(m.fail(code, why))
+        return events
+    end function
+
+    private function fail(code as integer, why as string) as object
+        m.drop()
+        return [{ kind: "closed", code: code, why: why }]
+    end function
+
+    private sub drop()
+        if m.sock <> invalid then m.sock.Close()
+        m.sock = invalid
+        m.id = -1
+        m.state = "closed"
+        m.inbox = CreateObject("roByteArray")
+        m.message = CreateObject("roByteArray")
+        m.messagekind = 0
+        m.outbox = []
+        m.outat = 0
+        m.waiting = false
+    end sub
+end class
+
+' ---- finding a program on the LAN
+
+' Listens for beacons and asks for them: by broadcast, then every address of this device's own network one by one, which also
+' works where a router drops broadcasts. A beacon is JSON such as { app, v, id, name, port }.
+' handle() gives the host that answered, or invalid: { id, name, address, port, v }
+class RkDiscovery
+    hosts = {}
+    private port as object
+    private app as string
+    private udpport as integer
+    private sock = invalid as dynamic
+    private id = -1 as integer
+    private clock as object
+    private sweepat = 0 as integer
+    private sweepnext = 0 as integer
+    private askat = 0 as integer
+    private base = "" as string
+
+    sub new(port as object, app as string, udpport as integer)
+        m.port = port
+        m.app = app
+        m.udpport = udpport
+        m.clock = CreateObject("roTimespan")
+    end sub
+
+    function start() as boolean
+        m.stop()
+        m.hosts = {}
+        m.sock = CreateObject("roDataGramSocket")
+        if m.sock = invalid then return false
+        m.sock.SetMessagePort(m.port)
+        m.sock.SetBroadcast(true)
+        own = CreateObject("roSocketAddress")
+        own.SetAddress("0.0.0.0:0")
+        m.sock.SetAddress(own)
+        m.sock.NotifyReadable(true)
+        m.id = m.sock.GetID()
+        m.base = rkOwnNetwork()
+        m.sweepat = m.clock.TotalMilliseconds() + 1200
+        m.sweepnext = 1
+        m.askat = 0
+        return true
+    end function
+
+    ' Call a few times a second.
+    sub tick()
+        if m.sock = invalid then return
+        now = m.clock.TotalMilliseconds()
+        if now >= m.askat
+            m.askat = now + 2000
+            m.ask("255.255.255.255")
+        end if
+        if m.hosts.Count() = 0 and m.base <> "" and now >= m.sweepat
+            m.sweepat = now + 150
+            for i = 1 to 32
+                if m.sweepnext > 254
+                    ' Once round, then a pause before the next.
+                    m.sweepnext = 1
+                    m.sweepat = now + 6000
+                    exit for
+                end if
+                m.ask(m.base + m.sweepnext.ToStr())
+                m.sweepnext = m.sweepnext + 1
+            end for
+        end if
+    end sub
+
+    private sub ask(host as string)
+        there = CreateObject("roSocketAddress")
+        there.SetAddress(host + ":" + m.udpport.ToStr())
+        m.sock.SetSendToAddress(there)
+        m.sock.SendStr(FormatJson({ app: m.app, ask: 1 }))
+    end sub
+
+    function handle(msg as dynamic) as object
+        if type(msg) <> "roSocketEvent" or m.sock = invalid then return invalid
+        if msg.GetSocketID() <> m.id then return invalid
+        found = invalid
+        while m.sock.IsReadable()
+            text = m.sock.ReceiveStr(1024)
+            if text = "" then exit while
+            b = rkParse(text)
+            port = rkNumber(b.port, 0)
+            if rkText(b.app, 40) = m.app and port > 0 and port < 65536 and rkText(b.id, 40) <> ""
+                ' The sender's address, not one written in the message: nobody can point us somewhere else.
+                from = m.sock.GetReceivedFromAddress().GetHostName()
+                found = { id: rkText(b.id, 40), name: rkText(b.name, 40, "Computer"), address: from, port: Int(port), v: rkNumber(b.v, 0) }
+                m.hosts[found.id] = found
+            end if
+        end while
+        return found
+    end function
+
+    sub stop()
+        if m.sock <> invalid then m.sock.Close()
+        m.sock = invalid
+        m.id = -1
+    end sub
+end class
+
+' "192.168.1." for a device at 192.168.1.23, or empty.
+function rkOwnNetwork() as string
+    info = CreateObject("roDeviceInfo")
+    addresses = info.GetIPAddrs()
+    if addresses = invalid then return ""
+    for each name in addresses
+        parts = addresses[name].Split(".")
+        if parts.Count() = 4 then return parts[0] + "." + parts[1] + "." + parts[2] + "."
+    end for
+    return ""
+end function

@@ -41,8 +41,8 @@ public partial class MainWindow : Window
     private const int MaxSimKeyHistory = 200;
     private string? _lastBuiltProjectDir;
 
-    private int _simWidth = 1280;
-    private int _simHeight = 720;
+    private int _simWidth = 1920;
+    private int _simHeight = 1080;
     private string? _lastBuiltZip;
     private bool _isBusy;
 
@@ -209,6 +209,7 @@ public partial class MainWindow : Window
             ("cert_check", "Runs bsc, bslint, manifest/PNG header dimension checks, deep links, and privacy scan."),
             ("run_tests", "Executes BrightScript unit tests offline inside the embedded interpreter."),
             ("run_channel_script", "Runs deterministic D-pad remote scripts and captures PNG viewport frames."),
+            ("party_test", "Plays a channel that hosts phones with virtual ones over a local relay, and returns TV frames."),
             ("device_info", "Queries LAN Roku ECP device-info while redacting serial numbers and private IDs."),
             ("device_install", "Sideloads a compiled channel .zip onto a Developer-Mode Roku via HTTP Digest Auth."),
             ("device_keypress", "Sends validated Roku ECP remote keypresses over LAN."),
@@ -601,6 +602,10 @@ public partial class MainWindow : Window
 
                 var lines = res.Steps.Select(s => $"#{s.Index + 1} [{s.Action}] {s.Detail}");
                 SimLogBox.Text = string.Join(Environment.NewLine, lines);
+                foreach (var problem in res.Problems.Concat(res.Layout))
+                {
+                    AppendSimLog($"[LOOK AT] {problem}");
+                }
                 StatusText.Text = $"Simulator ready ({res.Width}x{res.Height}, {res.DurationMs} ms)";
             }
             else
@@ -608,6 +613,66 @@ public partial class MainWindow : Window
                 StatusText.Text = $"Simulation failed: {res.Error ?? "no frame rendered"}";
                 AppendSimLog($"[SIM ERROR] {res.Error}");
             }
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"Simulation error: {ex.Message}";
+            AppendSimLog($"[SIM ERROR] {ex.Message}");
+        }
+        finally
+        {
+            SetBusy(false, StatusText.Text);
+        }
+    }
+
+    private async void ContactSheetBtn_Click(object sender, RoutedEventArgs e)
+    {
+        await RunIntoViewportAsync("Drawing the contact sheet...", async projectDir =>
+        {
+            var res = await _bridge.RunSimulationAsync(projectDir, _simKeyHistory, _framesDir, 1920, 1080, contactSheet: true);
+            var lines = res.Steps.Select(s => $"#{s.Index + 1} [{s.Action}] {s.Detail}").Concat(res.Problems.Concat(res.Layout).Select(p => $"[LOOK AT] {p}"));
+            return (res.Ok, res.ContactSheets, lines, $"Contact sheet: {res.Screenshots.Count} screens ({res.DurationMs} ms)", res.Error);
+        });
+    }
+
+    private async void PartyTestBtn_Click(object sender, RoutedEventArgs e)
+    {
+        await RunIntoViewportAsync("Playing with virtual phones...", async projectDir =>
+        {
+            var script = RuntimeCliBridge.FindPartyScript(projectDir);
+            if (script is null)
+            {
+                return (false, new List<string>(), Array.Empty<string>(), string.Empty, "This channel has no tests/party.json. See docs/PARTY-PROTOCOL.md and samples/party-channel.");
+            }
+            var res = await _bridge.RunPartyTestAsync(projectDir, script, Path.Combine(_framesDir, "party"));
+            var lines = res.Steps.Select(s => $"#{s.Index + 1} [{(s.Ok ? "OK" : "FAIL")}] {s.Action}: {s.Detail}").Concat(res.Problems.Concat(res.Layout).Select(p => $"[LOOK AT] {p}"));
+            return (res.Ok, res.Sheets, lines, $"Party test passed: {res.Steps.Count} steps, room {res.Code} ({res.DurationMs} ms)", res.Error);
+        });
+    }
+
+    /// <summary>Runs something that ends in a page of frames, and shows the page where the TV picture is.</summary>
+    private async Task RunIntoViewportAsync(string busyText, Func<string, Task<(bool Ok, List<string> Pages, IEnumerable<string> Lines, string Done, string? Error)>> work)
+    {
+        if (_isBusy) return;
+        var projectDir = GetProjectDir();
+        if (!Directory.Exists(projectDir))
+        {
+            StatusText.Text = "Select a valid channel project folder first.";
+            return;
+        }
+        SetBusy(true, busyText);
+        try
+        {
+            var (ok, pages, lines, done, error) = await work(projectDir);
+            SimLogBox.Text = string.Join(Environment.NewLine, lines);
+            if (pages.Count > 0 && File.Exists(pages[0]))
+            {
+                SimViewportImage.Source = LoadBitmapNoLock(pages[0]);
+                SimPlaceholderText.Visibility = Visibility.Collapsed;
+                SimTelemetryText.Text = $"Contact sheet  |  1920x1080{(pages.Count > 1 ? $"  |  page 1 of {pages.Count}" : string.Empty)}";
+            }
+            StatusText.Text = ok ? done : $"Failed: {error}";
+            if (!ok) AppendSimLog($"[ERROR] {error}");
         }
         catch (Exception ex)
         {

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- The network side of RokuCastPlayer. Used by that component only: place a RokuCastPlayer, not this. -->
+<component name="RokuCastTask" extends="Task">
+    <interface>
+        <!-- { do, n, ... } from the player. n counts up, so none is done twice. -->
+        <field id="command" type="assocarray" alwaysNotify="true" />
+        <!-- { kind, ... } to the player. -->
+        <field id="event" type="assocarray" alwaysNotify="true" />
+        <field id="discoveryPort" type="integer" value="47820" />
+    </interface>
+    <script type="text/brightscript" uri="pkg:/source/rokukit-net.bs" />
+    <script type="text/brightscript" uri="RokuCastTask.bs" />
+</component>

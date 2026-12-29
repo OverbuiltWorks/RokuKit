@@ -9,13 +9,14 @@ import {
   sendDeviceKeypress,
 } from "./device";
 import { isPathInside, lstatOrNull, redactSecrets } from "./security";
+import { runPartyTest } from "./party";
 import { runChannelSimulation } from "./simulator";
 import { runUnitTests } from "./tester";
 import { SimScriptStep } from "./types";
 
 export const MAX_LINE_BYTES = 2 * 1024 * 1024;
 const PROTOCOL_VERSION = "2024-11-05";
-const SERVER_INFO = { name: "rokukit", version: "0.1.0" };
+const SERVER_INFO = { name: "rokukit", version: "0.2.0" };
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -61,7 +62,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "run_channel_script",
-    description: "Run a local visual SceneGraph simulation and D-pad action script, outputting PNG frames and trace.",
+    description: "Run the channel's real scene locally with a D-pad action script; returns PNG frames, a trace, script errors and layout problems (cut-off or overlapping text). No network.",
     inputSchema: {
       type: "object",
       properties: {
@@ -74,8 +75,30 @@ const TOOL_DEFINITIONS = [
         outDir: { type: "string", description: "Directory where screenshot PNG frames are written." },
         width: { type: "number", description: "Render width in pixels (default 1280)." },
         height: { type: "number", description: "Render height in pixels (default 720)." },
+        contactSheet: { type: "boolean", description: "Also write all frames on one 1920x1080 page." },
       },
       required: ["projectDir"],
+    },
+  },
+  {
+    name: "party_test",
+    description:
+      "Play a channel that hosts phones: runs it with several virtual phones over a relay on this computer (docs/PARTY-PROTOCOL.md) and returns every step, TV frames, script errors and layout problems. The channel can reach this computer only.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectDir: { type: "string", description: "Path to the Roku channel project directory." },
+        clients: { type: "array", items: { type: "string" }, description: "Names of the phones." },
+        steps: {
+          type: "array",
+          description:
+            "Steps such as {do:'join',who:'*'}, {do:'tv',keys:['ok']}, {do:'wait-tv',text}, {do:'wait-view',who,kind}, {do:'answer',who,value}, {do:'choose'|'vote',who,pick}, tap, draw, disconnect, reconnect, offline, online, restart-relay, frame, wait, {do:'autoplay',ms,until}.",
+          items: { type: "object" },
+        },
+        relayHosts: { type: "array", items: { type: "string" }, description: "Host names built into the channel that should lead to the test relay." },
+        outDir: { type: "string", description: "Directory where TV frames are written." },
+      },
+      required: ["projectDir", "clients", "steps"],
     },
   },
   {
@@ -272,8 +295,15 @@ async function dispatchTool(name: string, args: Record<string, unknown>): Promis
         outDir: args.outDir !== undefined && args.outDir !== "" ? assertMcpPathAllowed(args.outDir, "outDir") : undefined,
         width: typeof args.width === "number" ? args.width : undefined,
         height: typeof args.height === "number" ? args.height : undefined,
+        contactSheet: args.contactSheet === true,
       });
     }
+    case "party_test":
+      return runPartyTest({
+        projectDir: assertMcpPathAllowed(args.projectDir, "projectDir"),
+        script: { clients: args.clients, steps: args.steps, relayHosts: args.relayHosts },
+        outDir: args.outDir !== undefined && args.outDir !== "" ? assertMcpPathAllowed(args.outDir, "outDir") : undefined,
+      });
     case "device_info":
       return getDeviceInfo(String(optString(args.host, "host") ?? ""), optNumber(args.port, 8060));
     case "device_install":

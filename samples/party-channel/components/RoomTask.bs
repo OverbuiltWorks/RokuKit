@@ -1,0 +1,29 @@
+' Keeps the room on the relay, on a thread of its own.
+sub init()
+    m.top.functionName = "keepRoom"
+end sub
+
+sub keepRoom()
+    port = CreateObject("roMessagePort")
+    m.top.observeField("out", port)
+    room = new RkRoomHost(port, m.top.relay, "rokukit-party-sample")
+    room.open()
+    while true
+        msg = wait(100, port)
+        events = []
+        if type(msg) = "roSGNodeEvent"
+            o = msg.GetData()
+            if o.keep = true
+                room.show(o.id, o.d)
+            else
+                room.send(o.id, o.d)
+            end if
+        else if msg <> invalid
+            events = room.handle(msg)
+        end if
+        events.Append(room.tick())
+        for each e in events
+            m.top.event = e
+        end for
+    end while
+end sub

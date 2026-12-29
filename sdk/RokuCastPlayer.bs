@@ -1,0 +1,345 @@
+' RokuCast player (MIT). What it does and its fields are described in RokuCastPlayer.xml and docs/ROKUCAST.md.
+
+sub init()
+    for each name in ["castVideo", "castWait", "castVeil", "castTitle", "castText", "castTrack", "castRunner", "castHint", "castBar", "castHintTitle", "castHintText", "castRun", "castRunPath", "castHintIn", "castHintOut", "castWaitTimer", "castHintTimer", "castRetry", "castStall", "castTask"]
+        m[name] = m.top.findNode(name)
+    end for
+    m.count = 0
+    m.wanted = false
+    m.active = false
+    m.linked = false
+    m.live = false
+    m.stream = ""
+    m.name = ""
+    m.playing = false
+    m.failures = 0
+    m.reported = 0
+    m.down = {}
+    m.since = CreateObject("roTimespan")
+    m.castTask.observeField("event", "onCastEvent")
+    m.castTask.observeField("state", "onCastTaskState")
+    m.castVideo.observeField("state", "onCastVideo")
+    m.castVideo.observeField("position", "onCastPosition")
+    m.castWaitTimer.observeField("fire", "onCastWait")
+    m.castHintTimer.observeField("fire", "onCastHintEnd")
+    m.castRetry.observeField("fire", "castPlay")
+    m.castStall.observeField("fire", "onCastStall")
+    onSize()
+end sub
+
+' ---- what the channel asks for
+
+sub onMode()
+    mode = LCase(m.top.mode)
+    castReset()
+    if mode = "find"
+        castShow("finding", "")
+        castAsk({ do: "find" })
+    else if mode = "connect"
+        m.active = true
+        m.top.status = invalid
+        m.name = ""
+        hosts = m.top.hosts
+        if hosts <> invalid
+            for each id in hosts
+                if hosts[id].address = m.top.address then m.name = hosts[id].name
+            end for
+        end if
+        castShow("pairing", "")
+        castAsk({ do: "connect", address: m.top.address, code: m.top.code, name: m.name })
+    else
+        castAsk({ do: "off" })
+        castShow("idle", "")
+    end if
+end sub
+
+' For keys the player keeps, or buttons of your own: sendKey("back", true), then sendKey("back", false).
+function sendKey(key as string, press as boolean) as boolean
+    if not m.linked then return false
+    castAsk({ do: "key", key: key, press: press })
+    return true
+end function
+
+function onKeyEvent(key as string, press as boolean) as boolean
+    if not m.active then return false
+    if key = "back"
+        if press then castLeave("")
+        return true
+    end if
+    if not m.top.sendKeys then return false
+    ' A key that was pressed before the stream was there is released without anybody waiting for it.
+    if not press and m.down[key] = invalid then return true
+    m.down.Delete(key)
+    if press and m.linked then m.down[key] = true
+    sendKey(key, press)
+    return true
+end function
+
+' Ends the stream from this side.
+sub castLeave(message as string)
+    castReset()
+    castAsk({ do: "off" })
+    castShow("ended", message)
+end sub
+
+sub castReset()
+    m.active = false
+    m.linked = false
+    m.live = false
+    m.failures = 0
+    m.down = {}
+    castHalt()
+    m.castHintTimer.control = "stop"
+    m.castHint.visible = false
+end sub
+
+' ---- the task
+
+sub castAsk(c as object)
+    m.count = m.count + 1
+    c.n = m.count
+    m.wanted = c.do <> "off"
+    m.castTask.discoveryPort = m.top.discoveryPort
+    m.castTask.command = c
+    if m.wanted and m.castTask.state <> "run" then m.castTask.control = "RUN"
+end sub
+
+' The task ends after "off". Something new may have been asked for in that moment: then it starts again.
+sub onCastTaskState()
+    ' "stop" is different: then the channel itself is closing.
+    if m.castTask.state = "done" and m.wanted
+        c = m.castTask.command
+        if c.do = "find" or c.do = "connect" then m.castTask.control = "RUN"
+    end if
+end sub
+
+sub onCastEvent()
+    e = m.castTask.event
+    if e = invalid then return
+    if e.kind = "hosts"
+        m.top.hosts = e.hosts
+        return
+    end if
+    ' A late answer to something that was given up.
+    if not m.active then return
+    if e.kind = "paired"
+        m.name = e.name
+        m.stream = e.stream
+        castShow("buffering", "")
+    else if e.kind = "linked"
+        m.linked = true
+        if m.playing then castShow("playing", "")
+    else if e.kind = "status"
+        castStatus(e)
+    else if e.kind = "restart"
+        castHalt()
+        castPlay()
+    else if e.kind = "lost"
+        m.linked = false
+        castShow("reconnecting", "The connection to " + m.name + " was lost. Trying again.")
+    else if e.kind = "bye"
+        m.wanted = false
+        castReset()
+        castShow("ended", e.message)
+    else if e.kind = "failed"
+        m.wanted = false
+        castReset()
+        castShow("error", e.message)
+    end if
+end sub
+
+sub castStatus(e as object)
+    fresh = false
+    old = m.top.status
+    if old <> invalid then fresh = old.title <> e.title or old.text <> e.text
+    m.top.status = { title: e.title, text: e.text, live: e.live }
+    m.live = e.live
+    if not m.live
+        castHalt()
+        castShow("buffering", "Waiting for the picture from " + m.name + ".")
+    else if m.castVideo.state <> "playing" and m.castVideo.state <> "buffering"
+        castPlay()
+    else if m.playing and fresh
+        castHintShow()
+    end if
+end sub
+
+' ---- the picture
+
+sub castPlay()
+    if not m.active or not m.live then return
+    m.castRetry.control = "stop"
+    content = CreateObject("roSGNode", "ContentNode")
+    content.url = m.stream
+    content.streamFormat = "hls"
+    content.live = true
+    if m.top.startOffset > 0 then content.playStart = -m.top.startOffset
+    if m.top.state <> "reconnecting" then castShow("buffering", "")
+    m.castVideo.visible = true
+    m.castVideo.content = content
+    m.castVideo.control = "play"
+    m.castStall.control = "start"
+end sub
+
+sub castHalt()
+    m.playing = false
+    m.castRetry.control = "stop"
+    m.castStall.control = "stop"
+    s = m.castVideo.state
+    if s = "playing" or s = "buffering" or s = "paused" or s = "error" or s = "finished" then m.castVideo.control = "stop"
+    m.castVideo.visible = false
+end sub
+
+sub onCastVideo()
+    if not m.active then return
+    s = m.castVideo.state
+    if s = "playing"
+        first = not m.playing
+        m.playing = true
+        if first then m.since.Mark()
+        m.castStall.control = "stop"
+        castShow("playing", "")
+        castReport("playing")
+        if first then castHintShow()
+    else if s = "buffering"
+        m.playing = false
+        m.castStall.control = "start"
+        if m.top.state = "playing" then castShow("buffering", "")
+        castReport("buffering")
+    else if s = "error" or s = "finished"
+        castAgain(m.castVideo.errorMsg)
+    end if
+end sub
+
+' The device waits for a stream that does not go on.
+sub onCastStall()
+    if m.active and not m.playing then castAgain("The stream does not go on.")
+end sub
+
+sub castAgain(why as string)
+    castReport("reconnecting")
+    castHalt()
+    if not m.linked
+        ' Without a connection nothing can play. The task tries again, and the status that follows starts the picture.
+        castShow("reconnecting", "The connection to " + m.name + " was lost. Trying again.")
+        return
+    end if
+    m.failures = m.failures + 1
+    if m.failures >= 10
+        castReset()
+        castAsk({ do: "off" })
+        if why = "" then why = "The stream ends again and again."
+        castShow("error", "This TV cannot play the picture from " + m.name + ". " + why)
+        return
+    end if
+    castShow("reconnecting", "The picture stopped. Trying again.")
+    pause = 0.5 * m.failures
+    if pause > 5 then pause = 5
+    m.castRetry.duration = pause
+    m.castRetry.control = "start"
+end sub
+
+sub onCastPosition()
+    p = m.castVideo.position
+    if not m.playing then return
+    ' It really runs: forget earlier failures.
+    if m.failures > 0 and m.since.TotalSeconds() >= 10 then m.failures = 0
+    if p < m.reported or p - m.reported >= 2 then castReport("playing")
+end sub
+
+sub castReport(state as string)
+    m.reported = m.castVideo.position
+    if m.linked then castAsk({ do: "state", state: state, position: m.reported })
+end sub
+
+' ---- what people see
+
+sub castShow(state as string, message as string)
+    if m.top.message <> message then m.top.message = message
+    ' While the picture goes on, a lost control connection is no reason to cover it.
+    waiting = state = "pairing" or state = "buffering" or (state = "reconnecting" and not m.playing)
+    if waiting
+        title = "One moment"
+        if state = "pairing" then title = "Connecting"
+        if state = "reconnecting" then title = "Connecting again"
+        m.castTitle.text = title
+        if message = "" and m.name <> "" then message = m.name
+        m.castText.text = message
+        if not m.castWait.visible then m.castWaitTimer.control = "start"
+    else
+        m.castWaitTimer.control = "stop"
+        m.castRun.control = "stop"
+        m.castWait.visible = false
+    end if
+    ' Last: whoever watches this field finds everything else in place.
+    if m.top.state <> state then m.top.state = state
+end sub
+
+' Only after a moment: a short wait needs no message.
+sub onCastWait()
+    m.castWait.visible = true
+    m.castRun.control = "start"
+end sub
+
+sub castHintShow()
+    title = m.name
+    text = "Back: leave"
+    s = m.top.status
+    if s <> invalid
+        if s.title <> "" then title = s.title
+        if s.text <> "" then text = s.text + "     Back: leave"
+    end if
+    m.castHintTitle.text = title
+    m.castHintText.text = text
+    m.castHintOut.control = "stop"
+    if not m.castHint.visible or m.castHint.opacity < 1
+        m.castHint.visible = true
+        m.castHintIn.control = "start"
+    end if
+    m.castHintTimer.control = "start"
+end sub
+
+sub onCastHintEnd()
+    m.castHintOut.control = "start"
+end sub
+
+' Everything is laid out for 1920x1080 and scaled to the size given, for channels that design for 1280x720.
+sub onSize()
+    w = m.top.width
+    h = m.top.height
+    k = w / 1920
+    m.castVideo.width = w
+    m.castVideo.height = h
+    m.castVeil.width = w
+    m.castVeil.height = h
+    wide = 1400 * k
+    margin = (w - wide) / 2
+    m.castTitle.translation = [margin, h * 0.36]
+    m.castTitle.width = wide
+    m.castText.translation = [margin, h * 0.36 + 90 * k]
+    m.castText.width = wide
+    m.castText.height = 150 * k
+    m.castText.maxLines = 3
+    long = 420 * k
+    from = (w - long) / 2
+    y = h * 0.36 + 270 * k
+    m.castTrack.translation = [from, y]
+    m.castTrack.width = long
+    m.castTrack.height = 6 * k
+    m.castRunner.translation = [from, y]
+    m.castRunner.width = long / 4
+    m.castRunner.height = 6 * k
+    m.castRunPath.keyValue = [[from, y], [from + long * 0.75, y], [from, y]]
+    tall = 84 * k
+    side = 96 * k
+    top = h - 54 * k - tall
+    m.castBar.translation = [side, top]
+    m.castBar.width = w - 2 * side
+    m.castBar.height = tall
+    m.castHintTitle.translation = [side + 32 * k, top]
+    m.castHintTitle.width = 760 * k
+    m.castHintTitle.height = tall
+    m.castHintText.translation = [side + 820 * k, top]
+    m.castHintText.width = w - 2 * side - 852 * k
+    m.castHintText.height = tall
+end sub

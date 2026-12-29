@@ -1,0 +1,25 @@
+sub TestJoinAndComeBack()
+    race = raceNew()
+    a = raceJoin(race, 1, "Ann", "k1")
+    raceJoin(race, 2, "Ben", "k2")
+    race.phase = "race"
+    assertTrue(raceTap(race, 1))
+    again = raceJoin(race, 9, "Ann", "k1")
+    assertEqual(race.players.Count(), 2, "coming back adds nobody")
+    assertEqual(again.score, 1, "and keeps the score")
+    assertEqual(a.id, 9)
+    assertFalse(raceTap(race, 1), "the old number is nobody now")
+end sub
+
+sub TestVotes()
+    race = raceNew()
+    raceJoin(race, 1, "Ann", "k1")
+    raceJoin(race, 2, "Ben", "k2")
+    assertFalse(raceVote(race, 1, 0), "not before the vote")
+    race.phase = "vote"
+    assertTrue(raceVote(race, 1, 1))
+    assertFalse(raceVote(race, 1, 0), "one vote each")
+    assertFalse(raceVote(race, 2, 7), "nobody at 7")
+    assertFalse(raceVote(race, 2, "1"), "a text is no vote")
+    assertEqual(race.players[1].votes, 1)
+end sub

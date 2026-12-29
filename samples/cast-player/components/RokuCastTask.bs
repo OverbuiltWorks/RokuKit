@@ -1,0 +1,226 @@
+' RokuCast network task (MIT). Finds computers, pairs with a code and keeps the control connection. Sockets are not allowed on
+' the render thread, so all of it is here; RokuCastPlayer only sets fields. The protocol is in docs/ROKUCAST.md.
+
+sub init()
+    m.top.functionName = "castWork"
+end sub
+
+sub castWork()
+    m.port = CreateObject("roMessagePort")
+    m.clock = CreateObject("roTimespan")
+    m.http = new RkHttp(m.port)
+    m.finder = new RkDiscovery(m.port, "rokucast", m.top.discoveryPort)
+    m.line = new RkWebSocket(m.port)
+    m.done = 0
+    ' off, find, pair, link (opening the control connection), on, lost (waiting to try again)
+    m.phase = "off"
+    m.seen = {}
+    m.host = invalid
+    m.lostat = 0
+    m.tries = 0
+    m.nextat = 0
+    m.top.observeField("command", m.port)
+    castObey(m.top.command)
+    while m.phase <> "off"
+        msg = wait(100, m.port)
+        if type(msg) = "roSGNodeEvent"
+            castObey(msg.getData())
+        else if msg <> invalid
+            castFound(m.finder.handle(msg))
+            castAnswer(m.http.handle(msg))
+            castHear(m.line.handle(msg))
+        end if
+        for each r in m.http.tick()
+            castAnswer(r)
+        end for
+        castHear(m.line.tick())
+        castTick()
+    end while
+    m.top.unobserveField("command")
+    m.finder.stop()
+    m.http.cancelAll()
+    m.line.close()
+end sub
+
+sub castTell(event as object)
+    m.top.event = event
+end sub
+
+sub castFail(why as string, message as string)
+    m.line.close()
+    m.http.cancelAll()
+    m.phase = "off"
+    castTell({ kind: "failed", why: why, message: message })
+end sub
+
+sub castObey(c as dynamic)
+    if not rkIsMap(c) then return
+    n = rkNumber(c.n, 0)
+    if n <= m.done then return
+    m.done = n
+    what = rkText(c.do, 12)
+    if what = "find"
+        m.line.close()
+        m.http.cancelAll()
+        m.seen = {}
+        m.phase = "find"
+        m.finder.start()
+        castTell({ kind: "hosts", hosts: {} })
+    else if what = "connect"
+        m.finder.stop()
+        m.line.close()
+        m.http.cancelAll()
+        castPair(rkText(c.address, 100).Trim(), rkText(c.code, 16), rkText(c.name, 40))
+    else if what = "off"
+        m.phase = "off"
+    else if what = "key"
+        castSend({ t: "key", key: c.key, press: c.press })
+    else if what = "state"
+        castSend({ t: "state", state: c.state, position: c.position })
+    end if
+end sub
+
+sub castSend(d as object)
+    if m.phase = "on" then m.line.sendText(FormatJson(d))
+end sub
+
+' ---- finding
+
+sub castFound(host as dynamic)
+    if host = invalid or m.phase <> "find" then return
+    known = m.seen[host.id] <> invalid
+    m.seen[host.id] = m.clock.TotalMilliseconds()
+    if not known then castHosts()
+end sub
+
+sub castHosts()
+    hosts = {}
+    for each id in m.finder.hosts
+        h = m.finder.hosts[id]
+        hosts[id] = { name: h.name, address: h.address + ":" + h.port.ToStr(), v: h.v }
+    end for
+    castTell({ kind: "hosts", hosts: hosts })
+end sub
+
+' ---- pairing
+
+sub castPair(address as string, code as string, label as string)
+    if address = ""
+        castFail("address", "Choose a computer first.")
+        return
+    end if
+    if Instr(1, address, ":") = 0 then address = address + ":47820"
+    if label = "" then label = "the computer"
+    m.host = { address: address, name: label, control: "", stream: "" }
+    m.phase = "pair"
+    if not m.http.postJson("http://" + address + "/pair", { v: 1, code: UCase(code.Trim()) }, "pair", { timeoutms: 8000 })
+        castFail("unreachable", castNoAnswer())
+    end if
+end sub
+
+function castNoAnswer() as string
+    return "No answer from " + m.host.name + ". Are the TV and the computer in the same network? A firewall on the computer may also block it."
+end function
+
+sub castAnswer(r as dynamic)
+    if r = invalid or m.phase <> "pair" then return
+    if r.ok
+        control = rkText(r.json.control, 200)
+        stream = rkText(r.json.stream, 200)
+        if rkNumber(r.json.v, 0) <> 1 or Left(control, 3) <> "/s/" or Left(stream, 3) <> "/s/"
+            castFail("version", "This channel and the program on the computer do not fit together. Update both.")
+            return
+        end if
+        m.host.name = rkText(r.json.name, 40, m.host.name)
+        m.host.control = control
+        m.host.stream = "http://" + m.host.address + stream
+        castTell({ kind: "paired", name: m.host.name, stream: m.host.stream })
+        m.tries = 0
+        m.lostat = m.clock.TotalMilliseconds()
+        castLink()
+    else if r.status = 403 or r.status = 400
+        castFail("code", "That code is not right. Look at the code on the computer and try again.")
+    else if r.status = 429
+        castFail("locked", "Too many wrong codes. Wait a minute, then use the code the computer shows now.")
+    else if r.status > 0
+        castFail("version", "The computer answered in a way this channel does not understand. Update both.")
+    else
+        castFail("unreachable", castNoAnswer())
+    end if
+end sub
+
+' ---- control connection
+
+sub castLink()
+    m.phase = "link"
+    if not m.line.open("ws://" + m.host.address + m.host.control) then castLost("")
+end sub
+
+sub castHear(events as object)
+    for each e in events
+        if e.kind = "open"
+            m.phase = "on"
+            m.tries = 0
+            castTell({ kind: "linked" })
+        else if e.kind = "text"
+            castSaid(rkParse(e.text))
+        else if e.kind = "closed" and (m.phase = "on" or m.phase = "link")
+            castLost(e.why)
+        end if
+        if m.phase = "off" then return
+    end for
+end sub
+
+sub castSaid(d as object)
+    what = rkText(d.t, 12)
+    if what = "status"
+        live = true
+        if type(d.live) = "Boolean" or type(d.live) = "roBoolean" then live = d.live
+        castTell({ kind: "status", title: rkText(d.title, 60), text: rkText(d.text, 120), live: live })
+    else if what = "restart"
+        castTell({ kind: "restart" })
+    else if what = "bye"
+        m.phase = "off"
+        message = m.host.name + " has ended the stream."
+        if rkText(d.why, 12) = "replaced" then message = "Another TV is showing " + m.host.name + " now."
+        castTell({ kind: "bye", message: message })
+    end if
+end sub
+
+sub castLost(why as string)
+    now = m.clock.TotalMilliseconds()
+    if Left(why, 8) = "refused:" and Instr(1, why, " 404") > 0
+        castFail("gone", m.host.name + " was started again. Enter the code it shows now.")
+        return
+    end if
+    if m.tries = 0 then m.lostat = now
+    if now - m.lostat > 120000
+        castFail("unreachable", castNoAnswer())
+        return
+    end if
+    m.tries = m.tries + 1
+    m.phase = "lost"
+    pause = 500 * m.tries
+    if pause > 5000 then pause = 5000
+    m.nextat = now + pause
+    if m.tries = 1 then castTell({ kind: "lost" })
+end sub
+
+sub castTick()
+    now = m.clock.TotalMilliseconds()
+    if m.phase = "find"
+        m.finder.tick()
+        ' A computer that no longer answers is no choice.
+        gone = false
+        for each id in m.seen.Keys()
+            if now - m.seen[id] > 9000
+                m.seen.Delete(id)
+                m.finder.hosts.Delete(id)
+                gone = true
+            end if
+        end for
+        if gone then castHosts()
+    else if m.phase = "lost" and now >= m.nextat
+        castLink()
+    end if
+end sub

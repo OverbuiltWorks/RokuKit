@@ -1,0 +1,31 @@
+{
+  "clients": ["Ann", "Ben", "Cleo", "Maximiliane"],
+  "relayHosts": ["party.example"],
+  "steps": [
+    { "do": "wait-tv", "text": "Waiting for two players" },
+    { "do": "join", "who": "Ann" },
+    { "do": "join", "who": ["Ben", "Cleo", "Maximiliane"] },
+    { "do": "wait-tv", "text": "Press OK to start" },
+    { "do": "wait-tv", "text": "Maximiliane" },
+    { "do": "frame", "name": "1-lobby", "text": "Four phones in the lobby" },
+    { "do": "tv", "keys": ["ok"] },
+    { "do": "wait-view", "kind": "tap" },
+    { "do": "tap", "who": "Ann", "times": 25 },
+    { "do": "tap", "who": "Ben", "times": 12 },
+    { "do": "disconnect", "who": "Cleo" },
+    { "do": "wait-tv", "text": "away" },
+    { "do": "frame", "name": "2-race", "text": "The race, with Cleo's phone gone" },
+    { "do": "reconnect", "who": "Cleo" },
+    { "do": "wait-view", "kind": "choice", "text": "two thumbs", "ms": 12000 },
+    { "do": "vote", "who": "*", "text": "Ann" },
+    { "do": "wait-tv", "text": "Ann wins the race" },
+    { "do": "expect-tv", "text": "4 votes" },
+    { "do": "frame", "name": "3-end", "text": "Votes counted" },
+    { "do": "restart-relay" },
+    { "do": "wait", "ms": 1500 },
+    { "do": "reconnect", "who": "*" },
+    { "do": "wait-view", "who": "Ann", "text": "25 taps" },
+    { "do": "tv", "keys": ["ok"] },
+    { "do": "wait-tv", "text": "Press OK to start" }
+  ]
+}

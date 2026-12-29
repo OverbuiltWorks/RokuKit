@@ -1,0 +1,35 @@
+' Draws with roScreen for tests/live.mjs: a sprite that moves, turns and mirrors, text, and the last key.
+sub Main()
+    screen = CreateObject("roScreen", true, 1280, 720)
+    port = CreateObject("roMessagePort")
+    screen.SetMessagePort(port)
+    screen.SetAlphaEnable(true)
+    fonts = CreateObject("roFontRegistry")
+    big = fonts.GetDefaultFont(48, true, false)
+    sprite = CreateObject("roBitmap", { width: 40, height: 20, AlphaEnable: true })
+    sprite.Clear(&hFF0000FF)
+    sprite.DrawRect(20, 0, 20, 20, &h0000FFFF)
+    sheet = CreateObject("roBitmap", "pkg:/images/two.png")
+    second = CreateObject("roRegion", sheet, 10, 0, 10, 10)
+    bad = CreateObject("roRegion", sheet, 15, 0, 10, 10)
+    print "bad region " + (bad = invalid).ToStr()
+    clock = CreateObject("roTimespan")
+    last = "none"
+    while true
+        msg = port.GetMessage()
+        if type(msg) = "roUniversalControlEvent"
+            last = msg.GetInt().ToStr()
+            print "code " + last
+            if last = "0" then return
+        end if
+        x = clock.TotalMilliseconds() \ 10
+        screen.Clear(&h102030FF)
+        screen.DrawObject(x, 100, sprite)
+        screen.DrawScaledObject(400, 100, -2.0, 2.0, sprite)
+        screen.DrawRotatedObject(600, 200, 90.0, sprite)
+        screen.DrawObject(700, 100, second)
+        screen.DrawRect(800, 100, 50, 50, &hFFFFFF80)
+        screen.DrawText("Key " + last, 100, 400, &hFFFFFFFF, big)
+        screen.SwapBuffers()
+    end while
+end sub

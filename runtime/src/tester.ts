@@ -265,9 +265,10 @@ async function runUnitTestsInStaging(
 
     let totalAssertions = 0;
 
-    for (const tc of discoveredCases) {
+    // Each test runs in a worker of its own, a few at a time; results keep the order of the files.
+    const runCase = async (tc: { file: string; relFile: string; fnName: string }, slot: number): Promise<void> => {
       const caseStart = Date.now();
-      const runnerPath = path.join(stagingDir, `__rokukit_run_${tc.fnName}.brs`);
+      const runnerPath = path.join(stagingDir, `__rokukit_run_${slot}.brs`);
       const runnerCode = [
         "sub Main()",
         "    __rkInitState()",
@@ -335,7 +336,7 @@ async function runUnitTestsInStaging(
       }
 
       totalAssertions += assertions;
-      testResults.push({
+      testResults[slot] = {
         name: tc.fnName,
         file: tc.relFile,
         passed,
@@ -343,8 +344,17 @@ async function runUnitTestsInStaging(
         durationMs: Date.now() - caseStart,
         error: failureMessage,
         output: userPrints,
-      });
-    }
+      };
+    };
+    let nextCase = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(4, discoveredCases.length) }, async () => {
+        while (nextCase < discoveredCases.length) {
+          const slot = nextCase++;
+          await runCase(discoveredCases[slot], slot);
+        }
+      })
+    );
 
     const passedCount = testResults.filter((t) => t.passed).length;
     const failedCount = testResults.length - passedCount;

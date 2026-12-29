@@ -3,7 +3,12 @@ import * as os from "os";
 import * as path from "path";
 import { LogLevel, ProgramBuilder } from "brighterscript";
 import { runBrsIsolated } from "./brsSandbox";
+import { contactSheet, SheetItem } from "./contactSheet";
+import { sanitizeFrameFileName } from "./frameName";
+import { LiveChannel } from "./live";
 import { parseManifestFile } from "./manifest";
+import { LocalNetOptions } from "./netBroker";
+import { layoutProblems } from "./party";
 import { renderSimulatedFramePng } from "./renderer";
 import { assertNoSymlinksOrEscapes, assertSafeOutputPath, readTextFileCapped, safeBrighterScriptOverrides } from "./security";
 import {
@@ -86,15 +91,7 @@ export function validateSimScript(raw: unknown): SimScriptStep[] {
   });
 }
 
-/** Restricts a screenshot file name to a safe single path segment ending in .png. */
-export function sanitizeFrameFileName(raw: string | undefined, fallback: string): string {
-  const base = path.basename(String(raw || "").replace(/\\/g, "/"));
-  let clean = base.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "");
-  if (!clean || clean === "_") clean = fallback;
-  if (!clean.toLowerCase().endsWith(".png")) clean = `${clean}.png`;
-  if (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(clean)) clean = `frame-${clean}`;
-  return clean.slice(0, 128);
-}
+export { sanitizeFrameFileName };
 
 export interface RunSimOptions {
   projectDir: string;
@@ -103,6 +100,13 @@ export interface RunSimOptions {
   outDir?: string;
   width?: number;
   height?: number;
+  /**
+   * "live" runs the channel's own Main and draws the scene it builds. "model" is the older preview, for channels that only have
+   * createNavigationState and handleRemoteKey. Default: live, and the preview when Main shows no screen.
+   */
+  engine?: "auto" | "live" | "model";
+  net?: LocalNetOptions;
+  contactSheet?: boolean;
 }
 
 function parseSceneGraphXml(projectDir: string): {
@@ -353,6 +357,114 @@ function hydrateStateFromJson(
   }
 }
 
+interface LiveContext {
+  projectDir: string;
+  channelTitle: string;
+  width: number;
+  height: number;
+  outDir: string;
+  started: number;
+  emptyState: SimScreenState;
+}
+
+/** Runs the script against the real channel. Null when Main shows nothing and the older preview should be tried. */
+async function runLive(options: RunSimOptions, steps: SimScriptStep[], c: LiveContext): Promise<SimRunResult | null> {
+  const base = { projectDir: c.projectDir, channelTitle: c.channelTitle, width: c.width, height: c.height, outDir: c.outDir, engine: "live" as const };
+  const screenshots: string[] = [];
+  const trace: SimStepTrace[] = [];
+  const sheet: SheetItem[] = [];
+  const layout: string[] = [];
+  let tv: LiveChannel | null = null;
+  let state: SimScreenState = { ...c.emptyState, channelTitle: c.channelTitle, statusBanner: "" };
+  let texts: string[] = [];
+  let error: string | undefined;
+  const result = (): SimRunResult => ({
+    ...base,
+    ok: !error,
+    screenshots,
+    contactSheets: [],
+    steps: trace,
+    screenText: texts,
+    finalState: state,
+    brsOutput: tv ? tv.log.map((l) => (l.error ? `[error] ${l.line}` : l.line)) : [],
+    problems: tv ? [...new Set(tv.problems())] : [],
+    layout,
+    durationMs: Date.now() - c.started,
+    error,
+  });
+  const look = async (live: LiveChannel) => {
+    texts = [...new Set((await live.texts()).map((t) => t.text))];
+    const info = await live.info({ state: "navstate" });
+    const held = info?.state ? hydrateStateFromJson(JSON.stringify(info.state), c.channelTitle, `${c.width}x${c.height}`, { labels: [], rects: [] }) : null;
+    state = held ?? { ...state, activeView: info?.scene || (info?.engine === "screen" ? "roScreen" : ""), statusBanner: texts[0] ?? "" };
+  };
+  try {
+    const first = steps[0]?.action === "deeplink" ? steps[0] : null;
+    tv = await LiveChannel.start({ projectDir: c.projectDir, width: c.width, height: c.height, net: options.net, launch: first ? { contentId: first.contentId ?? "", mediaType: first.mediaType ?? "" } : {} });
+    await tv.advance(200);
+    const info = tv.ended ? null : await tv.info();
+    if ((!info || info.engine === "none") && !tv.ended?.error && options.engine !== "live") {
+      await tv.stop();
+      return null;
+    }
+    for (let i = 0; i < steps.length; i++) {
+      const s = steps[i];
+      let ok = true;
+      let detail = "";
+      let shot: string | undefined;
+      if (tv.ended) throw new Error(tv.ended.error ?? `The channel ended before step ${i}`);
+      if (s.action === "wait") {
+        const ms = Math.max(0, Math.min(5000, s.ms ?? 100));
+        await tv.advance(ms);
+        detail = `Waited ${ms}ms`;
+      } else if (s.action === "screenshot") {
+        const fileName = sanitizeFrameFileName(s.name, `frame-${String(screenshots.length + 1).padStart(2, "0")}.png`);
+        shot = assertSafeOutputPath(path.join(c.outDir, fileName), c.projectDir);
+        const f = await tv.frame(c.width, c.height);
+        fs.mkdirSync(c.outDir, { recursive: true });
+        fs.writeFileSync(shot, f.png);
+        screenshots.push(shot);
+        sheet.push({ png: f.png, caption: fileName });
+        for (const p of layoutProblems(f.texts, c.width, c.height)) layout.push(`${fileName}: ${p}`);
+        detail = `Captured ${c.width}x${c.height} frame to ${fileName}`;
+      } else if (s.action === "assert-text") {
+        const want = (s.text || "").toLowerCase();
+        await look(tv);
+        ok = texts.some((t) => t.toLowerCase().includes(want)) || texts.join(" ").toLowerCase().includes(want);
+        detail = ok ? `Verified visible screen text contains '${s.text}'` : `Expected text '${s.text}' not found in current screen`;
+        if (!ok) error ??= `assert-text failed at step ${i}: expected '${s.text}' on screen`;
+      } else if (s.action === "deeplink") {
+        if (i > 0) await tv.input({ contentid: s.contentId ?? "", mediatype: s.mediaType ?? "" });
+        detail = `Deep link ${s.contentId}`;
+      } else if (s.action === "home") {
+        // Home leaves the channel; opening it again starts it afresh.
+        await tv.stop();
+        tv = await LiveChannel.start({ projectDir: c.projectDir, width: c.width, height: c.height, net: options.net });
+        await tv.advance(200);
+        detail = "Home, and started again";
+      } else {
+        await tv.key(s.action);
+        detail = `Key '${s.action}'`;
+      }
+      if (!tv.ended) await look(tv);
+      trace.push({ index: i, action: s.action, ok, detail, screenshotPath: shot, activeView: state.activeView, selectedIndex: state.selectedIndex, statusBanner: state.statusBanner });
+    }
+    if (tv.ended?.error) error ??= tv.ended.error;
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err);
+  }
+  const out = result();
+  await tv?.stop();
+  if (options.contactSheet && sheet.length) {
+    contactSheet(sheet, c.channelTitle).forEach((png, i) => {
+      const file = assertSafeOutputPath(path.join(c.outDir, `contact-sheet${i ? `-${i + 1}` : ""}.png`), c.projectDir);
+      fs.writeFileSync(file, png);
+      out.contactSheets!.push(file);
+    });
+  }
+  return out;
+}
+
 export async function runChannelSimulation(options: RunSimOptions): Promise<SimRunResult> {
   const started = Date.now();
   const projectDir = path.resolve(options.projectDir);
@@ -449,6 +561,10 @@ export async function runChannelSimulation(options: RunSimOptions): Promise<SimR
 
   const manifest = parseManifestFile(projectDir);
   const channelTitle = manifest?.entries.title || path.basename(projectDir);
+  if (options.engine !== "model") {
+    const live = await runLive(options, steps, { projectDir, channelTitle, width, height, outDir, started, emptyState });
+    if (live) return live;
+  }
   const xmlData = parseSceneGraphXml(projectDir);
   fs.mkdirSync(outDir, { recursive: true });
 
@@ -662,6 +778,7 @@ export async function runChannelSimulation(options: RunSimOptions): Promise<SimR
 
   return {
     ok: allOk,
+    engine: "model",
     projectDir,
     channelTitle,
     width,

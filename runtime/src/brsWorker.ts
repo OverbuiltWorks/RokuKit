@@ -2,6 +2,8 @@
 // (infinite loop, print flood) can be terminated by the parent without hanging the CLI / MCP server.
 import { parentPort, workerData } from "worker_threads";
 import { Writable } from "stream";
+import { extendBrsObjects, patchInterpreter } from "./brsNative";
+import { plainObjects, Registry } from "./liveNet";
 
 interface BrsWorkerInput {
   files: string[];
@@ -80,6 +82,8 @@ async function run(): Promise<void> {
   const out = captureStream(stdout, limits);
   const err = captureStream(stderr, limits);
   let error: string | undefined;
+  patchInterpreter();
+  extendBrsObjects(plainObjects(new Registry({})));
   try {
     await brs.execute(input.files, { root: input.root, stdout: out, stderr: err });
   } catch (e) {

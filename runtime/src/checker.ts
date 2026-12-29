@@ -48,12 +48,13 @@ const DEPRECATED_OR_PRIVATE_APIS: Array<{ pattern: RegExp; label: string }> = [
   { pattern: /\broImageCanvas\b/i, label: "Deprecated SDK1 roImageCanvas" },
   { pattern: /\broMessageDialog\b/i, label: "Deprecated SDK1 roMessageDialog" },
   { pattern: /\bGetDeviceUniqueId\b/i, label: "Deprecated GetDeviceUniqueId API" },
+  { pattern: /\bUpdateLastKeyPressTime\b/i, label: "UpdateLastKeypressTime, which certification no longer permits" },
   { pattern: /^\s*stop\s*(?:'|$)/im, label: "Debug 'stop' statement left in source code" },
 ];
 
 const IGNORED_SCAN_DIRS = new Set([".git", "node_modules", ".staging", "dist", "tests", "test", "__tests__"]);
 /** Top-level folders that the builder actually packages (mirrors builder.ts file globs). */
-const PACKAGED_ROOT_DIRS = new Set(["source", "components", "images", "fonts", "locale"]);
+const PACKAGED_ROOT_DIRS = new Set(["source", "components", "images", "fonts", "sounds", "data", "locale"]);
 const EXCLUDED_PACKAGE_FILES = new Set(["bsconfig.json", "bslint.json", "package.json", "package-lock.json", ".gitignore", "readme.md"]);
 
 interface RawBsDiagnostic {
@@ -251,6 +252,19 @@ export async function checkChannel(projectDirInput: string): Promise<CheckResult
       });
     }
 
+    // Since 1 October 2026 certification asks for this version of the SceneGraph callback model.
+    const rsg = manifest.entries.rsg_version;
+    const rsgOk = rsg !== undefined && Number(rsg) >= 1.3;
+    checks.push({
+      id: "CERT-RSG-VERSION",
+      name: "SceneGraph Version",
+      category: "manifest",
+      status: rsgOk ? "pass" : "fail",
+      message: rsgOk ? `Manifest declares rsg_version=${rsg}.` : `Manifest needs 'rsg_version=1.3' (certification requires it since October 2026; found ${rsg ?? "none"}).`,
+      file: "manifest",
+      line: manifest.lineNumbers.rsg_version,
+    });
+
     // 3. Actual PNG/JPEG header dimension validation on icons & splash screens
     for (const spec of ASSET_DIMENSION_SPECS) {
       const uri = manifest.entries[spec.key];
@@ -323,6 +337,25 @@ export async function checkChannel(projectDirInput: string): Promise<CheckResult
       if (/\bcontentId\b/i.test(text)) hasContentId = true;
       if (/\bmediaType\b/i.test(text)) hasMediaType = true;
     }
+
+    const everyScript = [...sourceFiles, ...collectFilesByExt(path.join(projectDir, "components"), new Set([".bs", ".brs"]), false)].map((f) => readTextFileCapped(f));
+    const code = everyScript.map((text) => text.replace(/^\s*'.*$/gm, "")).join("\n");
+    const beacon = /signalBeacon\s*\(\s*"AppLaunchComplete"/i.test(code);
+    checks.push({
+      id: "CERT-LAUNCH-BEACON",
+      name: "Launch Beacon",
+      category: "api",
+      status: beacon ? "pass" : "fail",
+      message: beacon ? 'The channel sends the "AppLaunchComplete" beacon.' : 'The channel never calls signalBeacon("AppLaunchComplete") once its home screen is drawn (certification 3.2).',
+    });
+    const hearsInput = /CreateObject\s*\(\s*"roInput"/i.test(code);
+    checks.push({
+      id: "CERT-DEEPLINK-INPUT",
+      name: "Deep Links While Running",
+      category: "deeplink",
+      status: hearsInput ? "pass" : "fail",
+      message: hearsInput ? "The channel listens to roInput events." : "The channel has no roInput object, so deep links sent while it runs are lost (certification 5.2).",
+    });
 
     if (!supportsLaunch) {
       checks.push({

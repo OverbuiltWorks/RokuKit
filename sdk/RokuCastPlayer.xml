@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!--
+    Shows the live picture of a desktop program and sends the keys of the remote back (docs/ROKUCAST.md).
+
+    mode         "find" looks for computers and fills hosts. "connect" pairs with address and code and plays. "stop" ends both.
+    address      "192.0.2.5:47820", or without the port.
+    code         the four letters the computer shows.
+    hosts        { id: { name, address, v } }
+    state        idle, finding, pairing, buffering, playing, reconnecting, error, ended
+    message      a sentence for people about the current problem, or empty.
+    status       { title, text, live } from the computer.
+    sendKeys     false keeps the remote for your channel while the picture goes on. Back always ends the stream.
+    startOffset  start this many seconds behind the newest picture. 0 leaves it to the device.
+    Give it the focus while it plays: player.setFocus(true).
+-->
+<component name="RokuCastPlayer" extends="Group">
+    <interface>
+        <field id="mode" type="string" alwaysNotify="true" onChange="onMode" />
+        <field id="address" type="string" />
+        <field id="code" type="string" />
+        <field id="hosts" type="assocarray" />
+        <field id="state" type="string" value="idle" />
+        <field id="message" type="string" />
+        <field id="status" type="assocarray" />
+        <field id="sendKeys" type="boolean" value="true" />
+        <field id="startOffset" type="float" value="0" />
+        <field id="discoveryPort" type="integer" value="47820" />
+        <field id="width" type="float" value="1920" onChange="onSize" />
+        <field id="height" type="float" value="1080" onChange="onSize" />
+        <function name="sendKey" />
+    </interface>
+    <script type="text/brightscript" uri="RokuCastPlayer.bs" />
+    <children>
+        <Video id="castVideo" visible="false" enableUI="false" enableTrickPlay="false" />
+        <Group id="castWait" visible="false">
+            <Rectangle id="castVeil" color="0x101014FF" />
+            <Label id="castTitle" font="font:LargeBoldSystemFont" color="0xF4F4F6FF" horizAlign="center" />
+            <Label id="castText" font="font:SmallSystemFont" color="0xB9BAC4FF" horizAlign="center" wrap="true" />
+            <Rectangle id="castTrack" color="0x2C2D36FF" />
+            <Rectangle id="castRunner" color="0xE86F3AFF" />
+        </Group>
+        <Group id="castHint" visible="false" opacity="0">
+            <Rectangle id="castBar" color="0x101014D8" />
+            <Label id="castHintTitle" font="font:SmallBoldSystemFont" color="0xF4F4F6FF" vertAlign="center" />
+            <Label id="castHintText" font="font:SmallSystemFont" color="0xD0D1D9FF" horizAlign="right" vertAlign="center" />
+        </Group>
+        <Animation id="castRun" duration="1.6" repeat="true" easeFunction="inOutCubic">
+            <Vector2DFieldInterpolator id="castRunPath" key="[0, 0.5, 1]" keyValue="[[0, 0], [0, 0], [0, 0]]" fieldToInterp="castRunner.translation" />
+        </Animation>
+        <Animation id="castHintIn" duration="0.25" easeFunction="outCubic">
+            <FloatFieldInterpolator key="[0, 1]" keyValue="[0, 1]" fieldToInterp="castHint.opacity" />
+        </Animation>
+        <Animation id="castHintOut" duration="0.6" easeFunction="inCubic">
+            <FloatFieldInterpolator key="[0, 1]" keyValue="[1, 0]" fieldToInterp="castHint.opacity" />
+        </Animation>
+        <Timer id="castWaitTimer" duration="0.7" />
+        <Timer id="castHintTimer" duration="6" />
+        <Timer id="castRetry" duration="1" />
+        <Timer id="castStall" duration="15" />
+        <RokuCastTask id="castTask" />
+    </children>
+</component>

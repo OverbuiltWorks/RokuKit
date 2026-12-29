@@ -191,6 +191,8 @@ export async function buildChannel(options: BuildOptions): Promise<BuildResult> 
         "components/**/*",
         "images/**/*",
         "fonts/**/*",
+        "sounds/**/*",
+        "data/**/*",
         "locale/**/*",
         "!tests/**/*",
         "!**/*.spec.bs",

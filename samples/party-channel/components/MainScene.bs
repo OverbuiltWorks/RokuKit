@@ -1,0 +1,180 @@
+sub init()
+    for each name in ["title", "line", "invite", "qr", "code", "address", "rows", "hint", "clock", "room"]
+        m[name] = m.top.findNode(name)
+    end for
+    m.race = raceNew()
+    m.left = 0
+    m.cards = []
+    m.clock.observeField("fire", "onClock")
+    m.room.observeField("event", "onRoom")
+    m.room.control = "RUN"
+    m.clock.control = "start"
+    draw()
+    m.top.setFocus(true)
+    m.top.signalBeacon("AppLaunchComplete")
+end sub
+
+sub onDeepLink()
+    ' This sample has one thing to open, and it is open already.
+end sub
+
+function onKeyEvent(key as string, press as boolean) as boolean
+    if not press or key <> "OK" then return false
+    race = m.race
+    if race.phase = "lobby" and race.players.Count() > 1
+        phase("race", 50)
+    else if race.phase = "end"
+        for each p in race.players
+            p.score = 0
+            p.votes = 0
+        end for
+        race.votes = {}
+        phase("lobby", 0)
+    end if
+    return true
+end function
+
+sub phase(name as string, ticks as integer)
+    m.race.phase = name
+    m.race.view = m.race.view + 1
+    m.left = ticks
+    for each p in m.race.players
+        showPhone(p)
+    end for
+    draw()
+end sub
+
+sub onClock()
+    if m.left = 0 then return
+    m.left = m.left - 1
+    if m.race.phase = "race" then drawRows()
+    if m.left > 0 then return
+    if m.race.phase = "race"
+        phase("vote", 150)
+    else if m.race.phase = "vote"
+        phase("end", 0)
+    end if
+end sub
+
+sub onRoom(msg as object)
+    e = msg.getData()
+    if e.kind = "ready"
+        m.code.text = e.code
+        m.qr.text = e.join
+        m.address.text = e.join.Replace("https://", "")
+        for each p in m.race.players
+            showPhone(p)
+        end for
+    else if e.kind = "join"
+        p = raceJoin(m.race, e.id, e.name, e.key)
+        if p <> invalid
+            showPhone(p)
+        else
+            m.room.out = { id: e.id, keep: true, d: { v: 0, k: "wait", title: "This game is full" } }
+        end if
+    else if e.kind = "left"
+        p = raceById(m.race, e.id)
+        if p <> invalid then p.here = false
+    else if e.kind = "msg"
+        if e.d.v <> m.race.view then return
+        if raceTap(m.race, e.id) then return
+        if raceVote(m.race, e.id, e.d.a)
+            p = raceById(m.race, e.id)
+            m.room.out = { id: e.id, keep: true, d: { v: m.race.view, k: "wait", sent: true, title: "You chose " + m.race.players[Int(e.d.a)].name } }
+            waiting = false
+            for each q in m.race.players
+                if q.here and m.race.votes[q.key] = invalid then waiting = true
+            end for
+            if not waiting then phase("end", 0)
+        end if
+    else if e.kind = "offline"
+        m.hint.text = "No connection to the internet. Trying again..."
+        return
+    end if
+    draw()
+end sub
+
+sub showPhone(p as object)
+    d = { v: m.race.view, k: "wait", title: "Hello " + p.name, text: "Look at the TV" }
+    if m.race.phase = "race"
+        d = { v: m.race.view, k: "tap", title: "Tap!", label: "TAP" }
+    else if m.race.phase = "vote"
+        options = []
+        for i = 0 to m.race.players.Count() - 1
+            options.Push({ id: i, label: m.race.players[i].name })
+        end for
+        d = { v: m.race.view, k: "choice", title: "Who used two thumbs?", options: options }
+    else if m.race.phase = "end"
+        d.title = p.score.ToStr() + " taps"
+    end if
+    m.room.out = { id: p.id, keep: true, d: d }
+end sub
+
+sub draw()
+    m.invite.visible = m.race.phase = "lobby"
+    if m.race.phase = "lobby"
+        m.line.text = "Scan the code with your phone. No app needed."
+        if m.race.players.Count() < 2
+            m.hint.text = "Waiting for two players"
+        else
+            m.hint.text = "Press OK to start"
+        end if
+    else if m.race.phase = "race"
+        m.line.text = "Tap your phone as fast as you can!"
+        m.hint.text = ""
+    else if m.race.phase = "vote"
+        m.line.text = "Who used two thumbs? Vote on your phone."
+    else
+        m.line.text = raceLeader(m.race).name + " wins the race."
+        m.hint.text = "Press OK to play again"
+    end if
+    drawRows()
+end sub
+
+sub drawRows()
+    players = m.race.players
+    while m.cards.Count() < players.Count()
+        i = m.cards.Count()
+        row = m.rows.createChild("Group")
+        row.translation = [0, i * 88]
+        back = row.createChild("Poster")
+        back.uri = "pkg:/images/rk-card.9.png"
+        back.width = 1088
+        back.height = 76
+        back.blendColor = "0x22335BFF"
+        bar = row.createChild("Poster")
+        bar.uri = "pkg:/images/rk-card.9.png"
+        bar.height = 76
+        bar.blendColor = "0xFCA311FF"
+        label = row.createChild("Label")
+        label.translation = [28, 0]
+        label.width = 700
+        label.height = 76
+        label.vertAlign = "center"
+        label.font = "font:SmallBoldSystemFont"
+        note = row.createChild("Label")
+        note.translation = [760, 0]
+        note.width = 300
+        note.height = 76
+        note.vertAlign = "center"
+        note.horizAlign = "right"
+        note.font = "font:SmallSystemFont"
+        m.cards.Push({ bar: bar, label: label, note: note })
+    end while
+    for i = 0 to players.Count() - 1
+        p = players[i]
+        c = m.cards[i]
+        c.bar.visible = p.score > 2
+        c.bar.width = 1088 * p.score / 40
+        c.label.text = p.name
+        c.label.color = "0xFFFFFFFF"
+        if m.race.phase = "lobby"
+            c.note.text = "ready"
+        else if m.race.phase = "end"
+            c.note.text = p.votes.ToStr() + " votes"
+        else
+            c.note.text = p.score.ToStr()
+        end if
+        if not p.here then c.note.text = "away"
+    end for
+end sub

@@ -1,7 +1,7 @@
 {
   "name": "RokuKit",
   "tagline": "Build, simulate, test, and deploy Roku channels from Windows — with live SceneGraph previews, certification checks, LAN stick bridge, and MCP.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "Overbuilt Works",
   "supportEmail": "support@overbuiltworks.com",
   "website": "https://overbuiltworks.com"

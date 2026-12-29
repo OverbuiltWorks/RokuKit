@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<component name="RoomTask" extends="Task">
+    <interface>
+        <field id="relay" type="string" />
+        <!-- { id, d, keep }: a message for a phone, or everybody (id 0) -->
+        <field id="out" type="assocarray" alwaysNotify="true" />
+        <field id="event" type="assocarray" alwaysNotify="true" />
+    </interface>
+    <script type="text/brightscript" uri="pkg:/source/rokukit-net.bs" />
+    <script type="text/brightscript" uri="RoomTask.bs" />
+</component>

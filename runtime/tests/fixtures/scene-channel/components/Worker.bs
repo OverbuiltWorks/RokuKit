@@ -1,0 +1,13 @@
+sub init()
+    m.top.functionName = "work"
+end sub
+
+sub work()
+    port = CreateObject("roMessagePort")
+    m.top.observeField("ask", port)
+    if m.top.ask <> "" then m.top.result = m.top.ask
+    while true
+        msg = wait(0, port)
+        if type(msg) = "roSGNodeEvent" then m.top.result = msg.getData()
+    end while
+end sub

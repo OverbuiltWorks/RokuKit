@@ -7,14 +7,52 @@ sub init()
     m.selectedTitle = m.top.FindNode("selectedTitle")
     m.selectedSummary = m.top.FindNode("selectedSummary")
     m.selectedMeta = m.top.FindNode("selectedMeta")
+    m.buttonLabel = m.top.FindNode("buttonLabel")
+    m.detailRing = m.top.FindNode("detailRing")
+    m.browse = m.top.FindNode("browse")
+    m.player = m.top.FindNode("player")
+    m.playerState = m.top.FindNode("playerState")
+    m.playerTitle = m.top.FindNode("playerTitle")
+    m.optionsPanel = m.top.FindNode("optionsPanel")
+    m.infoPanel = m.top.FindNode("infoPanel")
+    m.infoText = m.top.FindNode("infoText")
+    buildRows()
     refreshUi()
     m.top.SetFocus(true)
+    ' The first screen is complete: this ends the launch time Roku measures.
+    m.top.signalBeacon("AppLaunchComplete")
+end sub
+
+sub buildRows()
+    holder = m.top.FindNode("rows")
+    m.rows = []
+    y = 0
+    for each entry in m.navState.items
+        row = holder.createChild("Group")
+        row.translation = [0, y]
+        card = row.createChild("Poster")
+        card.uri = "pkg:/images/rk-card.9.png"
+        card.width = 572
+        card.height = 140
+        title = row.createChild("Label")
+        title.translation = [32, 26]
+        title.width = 508
+        title.font = "font:SmallBoldSystemFont"
+        title.text = entry.title
+        note = row.createChild("Label")
+        note.translation = [32, 82]
+        note.width = 508
+        note.font = "font:SmallestSystemFont"
+        note.color = "0x9E9B93FF"
+        note.text = entry.category + "   " + formatDuration(entry.durationSec)
+        m.rows.Push({ card: card, title: title, note: note })
+        y = y + 160
+    end for
 end sub
 
 sub onDeepLinkChanged()
-    contentId = m.top.deepLinkContentId
-    mediaType = m.top.deepLinkMediaType
-    resolved = resolveDeepLink({ contentId: contentId, mediaType: mediaType })
+    link = m.top.deepLink
+    resolved = resolveDeepLink({ contentId: link.contentid, mediaType: link.mediatype })
     if resolved.handled and resolved.item <> invalid
         idx = 0
         for each entry in m.navState.items
@@ -35,28 +73,49 @@ function onKeyEvent(key as string, press as boolean) as boolean
     if not press
         return false
     end if
+    ' Back on the first screen leaves the channel, which Roku does when nobody handles the key.
+    if key = "back" and m.navState.activeView = "home" and not m.navState.showOptions and not m.navState.showInfo
+        return false
+    end if
     m.navState = handleRemoteKey(m.navState, key)
     refreshUi()
     return true
 end function
 
 sub refreshUi()
-    item = m.navState.items[m.navState.selectedIndex]
-    if m.statusLabel <> invalid
-        m.statusLabel.text = m.navState.statusBanner
+    nav = m.navState
+    item = nav.items[nav.selectedIndex]
+    m.statusLabel.text = nav.statusBanner
+    for i = 0 to m.rows.Count() - 1
+        if i = nav.selectedIndex
+            m.rows[i].card.blendColor = "0xE86F3AFF"
+            m.rows[i].title.color = "0x161614FF"
+            m.rows[i].note.color = "0x3A1D0EFF"
+        else
+            m.rows[i].card.blendColor = "0x22211EFF"
+            m.rows[i].title.color = "0xF5F4F0FF"
+            m.rows[i].note.color = "0x9E9B93FF"
+        end if
+    end for
+    m.selectedCategory.text = UCase(item.category)
+    m.selectedTitle.text = item.title
+    m.selectedSummary.text = item.summary
+    m.selectedMeta.text = "Duration: " + formatDuration(item.durationSec) + "  |  Type: " + item.mediaType
+    m.detailRing.visible = nav.activeView = "detail"
+    if nav.activeView = "detail"
+        m.buttonLabel.text = "Play now"
+    else
+        m.buttonLabel.text = "Open details"
     end if
-    if item <> invalid
-        if m.selectedCategory <> invalid
-            m.selectedCategory.text = UCase(item.category)
-        end if
-        if m.selectedTitle <> invalid
-            m.selectedTitle.text = item.title
-        end if
-        if m.selectedSummary <> invalid
-            m.selectedSummary.text = item.summary
-        end if
-        if m.selectedMeta <> invalid
-            m.selectedMeta.text = "Duration: " + formatDuration(item.durationSec) + "  |  Type: " + item.mediaType
-        end if
+    m.browse.visible = nav.activeView <> "player"
+    m.player.visible = nav.activeView = "player"
+    if nav.isPlaying
+        m.playerState.text = "PLAYING"
+    else
+        m.playerState.text = "PAUSED"
     end if
+    m.playerTitle.text = item.title
+    m.optionsPanel.visible = nav.showOptions
+    m.infoPanel.visible = nav.showInfo
+    m.infoText.text = "View: " + nav.activeView + Chr(10) + "Last key: " + nav.lastKey
 end sub

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- RokuKit (MIT). A QR code made on the device: set text, and module, the side of one cell. A multiple of 3 stays sharp on
+     720p interfaces too. The code is (cells + 8) * module wide, with the light border scanners need; see the field side. -->
+<component name="RkQr" extends="Group">
+    <interface>
+        <field id="text" type="string" onChange="rkQrDraw" />
+        <field id="module" type="integer" value="9" onChange="rkQrDraw" />
+        <field id="dark" type="color" value="0x101010FF" />
+        <field id="light" type="color" value="0xFFFFFFFF" />
+        <field id="side" type="integer" value="0" />
+    </interface>
+    <script type="text/brightscript" uri="pkg:/source/rokukit-qr.bs" />
+    <script type="text/brightscript" uri="RkQr.bs" />
+</component>

@@ -1,0 +1,74 @@
+sub init()
+    m.ticks = 0
+    m.top.setFocus(true)
+    m.top.findNode("p1").findNode("title").text = "first"
+    m.top.findNode("p2").findNode("title").text = "second"
+end sub
+
+sub onCount()
+    print "count " + m.top.count.ToStr()
+end sub
+
+sub onMode()
+    mode = m.top.mode
+    if mode = "copy"
+        bag = { list: [1, 2], name: "x" }
+        m.top.bag = bag
+        bag.name = "changed after"
+        got = m.top.bag
+        got.name = "changed in a copy"
+        got.list.Push(3)
+        print "bag " + m.top.bag.name + " " + m.top.bag.list.Count().ToStr()
+        m.top.count = 3
+        m.top.count = 4
+        m.top.count = "five"
+        m.top.nothing = 1
+        print "after " + m.top.count.ToStr()
+    else if mode = "timer"
+        m.top.findNode("tick").observeField("fire", "onTick")
+        m.top.findNode("tick").control = "start"
+    else if mode = "move"
+        m.top.findNode("move").control = "start"
+    else if mode = "task"
+        w = m.top.findNode("worker")
+        w.observeField("result", "onResult")
+        w.control = "RUN"
+        w.ask = "seven"
+        w.ask = "eight"
+    else if mode = "render"
+        x = CreateObject("roUrlTransfer")
+        print "transfer " + (x = invalid).ToStr()
+        print "waited " + (wait(10, CreateObject("roMessagePort")) = invalid).ToStr()
+    else if mode = "json"
+        print FormatJson({ a: "say " + Chr(34) + "hi" + Chr(34) + "\" + Chr(10), b: [1, 2.5, true, invalid], c: "" })
+        print chain().text().Trim()
+    end if
+end sub
+
+function chain() as object
+    m.ticks = m.ticks + 1
+    n = m.ticks
+    return { n: n, text: function() as string
+            return " once " + m.n.ToStr() + " "
+        end function }
+end function
+
+sub onTick()
+    m.ticks = m.ticks + 1
+    m.top.said = "tick " + m.ticks.ToStr()
+end sub
+
+sub onResult(msg as object)
+    print "result " + msg.getData() + " " + msg.getRoSGNode().state
+    if msg.getData() = "eight" then m.top.findNode("worker").control = "STOP"
+    if msg.getData() = "eight" then m.top.findNode("worker").observeField("state", "onState")
+end sub
+
+sub onState(msg as object)
+    print "worker " + msg.getData()
+end sub
+
+function onKeyEvent(key as string, press as boolean) as boolean
+    print "key " + key + " " + press.ToStr()
+    return key = "left"
+end function

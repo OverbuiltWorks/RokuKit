@@ -11,11 +11,15 @@ import {
   readDeviceTelnetLogs,
   sendDeviceKeypress,
 } from "./device";
+import { runCastCli } from "./cast";
 import { startMcpServer } from "./mcp";
+import { LocalNetOptions, parseMapHost } from "./netBroker";
+import { runPartyTest } from "./party";
+import { installSdk, SDK_PARTS } from "./sdkFiles";
 import { runChannelSimulation } from "./simulator";
 import { runUnitTests } from "./tester";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
 interface ParsedFlags {
   positionals: string[];
@@ -80,6 +84,13 @@ function flagNum(flags: Record<string, string | boolean>, key: string): number |
   return Number.isFinite(n) ? n : undefined;
 }
 
+/** --allow-local-net, --map-host name=http://127.0.0.1:port (several with commas) */
+function netFlags(flags: Record<string, string | boolean>): LocalNetOptions | undefined {
+  const map = flagStr(flags, "map-host");
+  if (!flags["allow-local-net"] && !map) return undefined;
+  return { allowLocal: true, mapHosts: Object.fromEntries((map ? map.split(",") : []).map(parseMapHost)) };
+}
+
 function printHelp(): void {
   const lines = [
     `RokuKit CLI v${VERSION} — Local Windows Roku Dev, Simulation, Certification & LAN Studio`,
@@ -88,7 +99,10 @@ function printHelp(): void {
     "  rokukit build <projectDir> [--out <file.zip>] [--json]",
     "  rokukit check <projectDir> [--json]",
     "  rokukit test <projectDir> [--json]",
-    "  rokukit run <projectDir> [--script <actions.json>] [--out-dir <dir>] [--width 1280] [--height 720] [--json]",
+    "  rokukit run <projectDir> [--script <actions.json>] [--out-dir <dir>] [--width 1920] [--height 1080] [--contact-sheet] [--engine live|model] [--allow-local-net] [--map-host <name>=http://127.0.0.1:<port>] [--json]",
+    "  rokukit party-test <projectDir> --script <party.json> [--relay http://127.0.0.1:<port>] [--out-dir <dir>] [--width 1920] [--height 1080] [--json]",
+    `  rokukit sdk <projectDir> [--parts ${Object.keys(SDK_PARTS).join(",")}] [--check] [--json]`,
+    "  rokukit cast --test-pattern [--size 1280x720] [--fps 30] [--input <ffmpeg args>] [--name <label>]",
     "  rokukit device discover [--timeout 2500] [--json]",
     "  rokukit device info --host <ip> [--port 8060] [--json]",
     "  rokukit device keypress --host <ip> --key <key> [--port 8060] [--json]",
@@ -187,6 +201,9 @@ async function main(): Promise<void> {
       outDir: flagStr(flags, "out-dir"),
       width: flagNum(flags, "width"),
       height: flagNum(flags, "height"),
+      engine: ["live", "model"].includes(flagStr(flags, "engine") ?? "") ? (flagStr(flags, "engine") as "live" | "model") : "auto",
+      net: netFlags(flags),
+      contactSheet: Boolean(flags["contact-sheet"]),
     });
     if (asJson) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
@@ -197,9 +214,50 @@ async function main(): Promise<void> {
       for (const s of result.steps) {
         process.stdout.write(`  [${s.ok ? "OK" : "FAIL"}] #${s.index} ${s.action}: ${s.detail}\n`);
       }
+      for (const f of result.contactSheets ?? []) process.stdout.write(`  Contact sheet: ${f}\n`);
+      for (const p of result.problems ?? []) process.stderr.write(`  Problem: ${p}\n`);
+      for (const p of result.layout ?? []) process.stderr.write(`  Layout: ${p}\n`);
       if (result.error) process.stderr.write(`Error: ${result.error}\n`);
     }
     process.exit(result.ok ? 0 : 1);
+  }
+
+  if (command === "party-test") {
+    const result = await runPartyTest({
+      projectDir: positionals[0] || ".",
+      scriptPath: flagStr(flags, "script"),
+      outDir: flagStr(flags, "out-dir"),
+      relay: flagStr(flags, "relay"),
+      width: flagNum(flags, "width"),
+      height: flagNum(flags, "height"),
+      seed: flagNum(flags, "seed"),
+      onStep: asJson ? undefined : (s) => process.stdout.write(`  [${s.ok ? "OK" : "FAIL"}] #${s.index} ${s.do}: ${s.detail} (${s.ms}ms)\n`),
+    });
+    if (asJson) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    else {
+      const good = result.steps.filter((s) => s.ok).length;
+      process.stdout.write(`Party test: ${good}/${result.steps.length} steps passed, ${result.frames.length} TV frame(s), room ${result.code || "-"}, ${result.durationMs}ms\n`);
+      for (const f of result.sheets) process.stdout.write(`  Contact sheet: ${f}\n`);
+      for (const p of result.problems) process.stderr.write(`  Problem: ${p}\n`);
+      for (const p of result.layout) process.stderr.write(`  Layout: ${p}\n`);
+      if (result.error) process.stderr.write(`Error: ${result.error}\n`);
+    }
+    process.exit(result.ok ? 0 : 1);
+  }
+
+  if (command === "sdk") {
+    const parts = flagStr(flags, "parts")?.split(",").map((p) => p.trim()).filter(Boolean);
+    const check = Boolean(flags.check);
+    const files = installSdk(positionals[0] || ".", parts, !check);
+    const ok = !check || files.every((f) => f.state === "same");
+    if (asJson) process.stdout.write(`${JSON.stringify({ ok, files }, null, 2)}\n`);
+    else for (const f of files) process.stdout.write(`  ${f.state.padEnd(8)}${f.file}\n`);
+    process.exit(ok ? 0 : 1);
+  }
+
+  if (command === "cast") {
+    await runCastCli(rawArgs.slice(1));
+    return;
   }
 
   if (command === "device") {

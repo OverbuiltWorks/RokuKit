@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<component name="Probe" extends="Scene">
+    <interface>
+        <field id="mode" type="string" onChange="onMode" />
+        <field id="said" type="string" alwaysNotify="true" />
+        <field id="bag" type="assocarray" />
+        <field id="count" type="integer" value="3" onChange="onCount" />
+    </interface>
+    <script type="text/brightscript" uri="Probe.bs" />
+    <children>
+        <Rectangle id="box" translation="[100, 100]" width="200" height="100" color="0xFF0000FF" />
+        <Rectangle id="half" translation="[100, 100]" width="100" height="100" color="0x0000FFFF" opacity="0.5" />
+        <Poster id="card" translation="[400, 100]" width="400" height="200" uri="pkg:/images/rk-card.9.png" blendColor="0x00FF00FF" />
+        <Label id="named" translation="[100, 400]" width="300" text="A label that is too long for its box" color="0xFFFFFFFF">
+            <Font role="font" uri="pkg:/images/face.ttf" size="40" />
+        </Label>
+        <Label id="wrapped" translation="[100, 500]" width="300" height="200" wrap="true" text="one two three four five six seven" />
+        <LayoutGroup id="line" translation="[1000, 100]" layoutDirection="horiz" itemSpacings="[20]">
+            <Rectangle id="l1" width="50" height="50" color="0xFFFFFFFF" />
+            <Rectangle id="l2" width="50" height="80" color="0xFFFFFFFF" />
+        </LayoutGroup>
+        <Part id="p1" translation="[1000, 400]" />
+        <Part id="p2" translation="[1000, 600]" />
+        <Rectangle id="mover" width="40" height="40" color="0xFFFF00FF" translation="[0, 900]" />
+        <Animation id="move" duration="1" easeFunction="linear">
+            <Vector2DFieldInterpolator key="[0, 1]" keyValue="[[0, 900], [1000, 900]]" fieldToInterp="mover.translation" />
+        </Animation>
+        <Timer id="tick" duration="0.25" repeat="true" />
+        <Worker id="worker" />
+    </children>
+</component>

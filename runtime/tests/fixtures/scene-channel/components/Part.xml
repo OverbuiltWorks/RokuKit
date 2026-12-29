@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<component name="Part" extends="Group">
+    <children>
+        <Label id="title" />
+    </children>
+</component>

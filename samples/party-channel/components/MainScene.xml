@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<component name="MainScene" extends="Scene">
+    <interface>
+        <field id="deeplink" type="string" onChange="onDeepLink" />
+    </interface>
+    <script type="text/brightscript" uri="pkg:/source/rokukit-net.bs" />
+    <script type="text/brightscript" uri="pkg:/source/Race.bs" />
+    <script type="text/brightscript" uri="MainScene.bs" />
+    <children>
+        <Rectangle width="1920" height="1080" color="0x14213DFF" />
+        <Label id="title" translation="[96, 72]" width="1728" text="Thumb Race" color="0xFFFFFFFF" font="font:ExtraLargeBoldSystemFont" />
+        <Label id="line" translation="[96, 150]" width="1728" color="0xC9D4EAFF" font="font:SmallSystemFont" />
+        <Group id="invite" translation="[1240, 240]">
+            <Poster width="584" height="700" uri="pkg:/images/rk-card.9.png" blendColor="0xFFFFFFFF" />
+            <RkQr id="qr" module="12" translation="[70, 60]" />
+            <Label id="code" translation="[0, 560]" width="584" horizAlign="center" color="0x14213DFF" font="font:ExtraLargeBoldSystemFont" />
+            <Label id="address" translation="[20, 632]" width="544" horizAlign="center" color="0x51607CFF" font="font:SmallestSystemFont" />
+        </Group>
+        <Group id="rows" translation="[96, 240]" />
+        <Label id="hint" translation="[96, 990]" width="1728" color="0xFCA311FF" font="font:SmallBoldSystemFont" />
+        <Timer id="clock" duration="0.1" repeat="true" />
+        <RoomTask id="room" relay="https://party.example" />
+    </children>
+</component>

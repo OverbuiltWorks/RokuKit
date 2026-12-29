@@ -14,6 +14,14 @@ RokuKit is licensed under the MIT License (see `LICENSE`). All direct and transi
 | `fflate` | 0.8.4 | MIT | https://github.com/101arrowz/fflate |
 | `pngjs` | 7.0.0 | MIT | https://github.com/pngjs/pngjs |
 
+### Fonts
+
+- **Fredoka** (Medium and Bold, Latin) in `runtime/assets/fonts/`: Copyright 2016 The Fredoka Project Authors, SIL Open Font License 1.1 (`OFL-Fredoka.txt`). Drawn in simulated frames in place of Roku's system font.
+
+### External programs, not included
+
+- **ffmpeg**: `rokukit cast` and the picture of `Video` nodes in simulated frames use an ffmpeg the user installed, as a separate program. RokuKit neither contains nor links it.
+
 ### Build / Dev Dependencies
 
 | Package | Version | License | Source |

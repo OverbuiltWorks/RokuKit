@@ -251,27 +251,54 @@ public sealed partial class RuntimeCliBridge : IDisposable
         return RunJsonAsync<TestRunResultDto>(["test", FullPathArg(projectDir, nameof(projectDir)), "--json"], null, TimeSpan.FromSeconds(120), ct);
     }
 
+    /// <summary>A contact sheet holds one frame per key; more than this would be too small to read.</summary>
+    public const int MaxContactSheetKeys = 23;
+
+    private static Dictionary<string, object> Screenshot(string name) => new() { ["action"] = "screenshot", ["name"] = name };
+
+    /// <summary>Path of a channel's party script, or null when it has none.</summary>
+    public static string? FindPartyScript(string projectDir)
+    {
+        var path = Path.Combine(FullPathArg(projectDir, nameof(projectDir)), "tests", "party.json");
+        return File.Exists(path) ? path : null;
+    }
+
+    /// <summary>Plays the channel with virtual phones as its party script says. Only this computer is reachable.</summary>
+    public Task<PartyRunResultDto> RunPartyTestAsync(string projectDir, string scriptPath, string outDir, CancellationToken ct = default)
+    {
+        var args = new List<string>
+        {
+            "party-test",
+            FullPathArg(projectDir, nameof(projectDir)),
+            Opt("script", FullPathArg(scriptPath, nameof(scriptPath))),
+            Opt("out-dir", FullPathArg(outDir, nameof(outDir))),
+            "--json",
+        };
+        return RunJsonAsync<PartyRunResultDto>(args, null, TimeSpan.FromMinutes(10), ct);
+    }
+
     public async Task<SimRunResultDto> RunSimulationAsync(
         string projectDir,
         IReadOnlyList<string> keySequence,
         string outDir,
         int width = 1280,
         int height = 720,
+        bool contactSheet = false,
         CancellationToken ct = default)
     {
         var steps = new List<Dictionary<string, object>>();
-        foreach (var rawKey in keySequence.Take(450))
+        foreach (var rawKey in keySequence.Take(contactSheet ? MaxContactSheetKeys : 450))
         {
             if (RemoteKeyValidator.TryNormalizeSimulatorAction(rawKey, out var action))
             {
+                if (contactSheet)
+                {
+                    steps.Add(Screenshot($"{steps.Count / 2 + 1:00}-before-{action}.png"));
+                }
                 steps.Add(new Dictionary<string, object> { ["action"] = action });
             }
         }
-        steps.Add(new Dictionary<string, object>
-        {
-            ["action"] = "screenshot",
-            ["name"] = "live-frame.png",
-        });
+        steps.Add(Screenshot("live-frame.png"));
 
         var fullOutDir = FullPathArg(outDir, nameof(outDir));
         Directory.CreateDirectory(fullOutDir);
@@ -289,6 +316,10 @@ public sealed partial class RuntimeCliBridge : IDisposable
                 Opt("height", Math.Clamp(height, 180, 1080).ToString(System.Globalization.CultureInfo.InvariantCulture)),
                 "--json",
             };
+            if (contactSheet)
+            {
+                args.Add("--contact-sheet");
+            }
             return await RunJsonAsync<SimRunResultDto>(args, null, TimeSpan.FromSeconds(60), ct);
         }
         finally

@@ -151,6 +151,13 @@ export interface SimRunResult {
   steps: SimStepTrace[];
   screenText: string[];
   finalState: SimScreenState;
+  /** "live": frames show the scene the channel built. "model": the simple preview of its navigation logic. */
+  engine?: "live" | "model";
+  contactSheets?: string[];
+  /** Script errors, and parts of the channel the simulator could not run. */
+  problems?: string[];
+  /** Text that is cut off, overlaps, or leaves the title-safe area in a captured frame. */
+  layout?: string[];
   brsOutput: string[];
   durationMs: number;
   error?: string;
