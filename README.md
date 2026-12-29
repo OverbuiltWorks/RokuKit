@@ -79,7 +79,7 @@ It shows layout, logic and network behaviour, not the speed of a device. Before 
 
 - Nodes such as `RowList`, `MarkupGrid`, `Keyboard` and dialogs are drawn as a labelled outline, and the run reports them. Frames never quietly leave something out.
 - Pictures are PNG. JPEG and WebP are reported as not shown.
-- One long-running Task at a time runs as on a device. A second one started meanwhile holds up the first until it ends, and the run says so.
+- One long-running Task at a time runs as on a device. A second one started meanwhile holds up the first until it ends, and the run says so. `Main` waits as well while a Task runs: a channel whose Task never ends should also listen to `roInput` in that Task.
 - System fonts look different: Roku's own font may not be redistributed, so the open font Fredoka stands in. Fonts in the package are drawn as they are.
 - `try`/`catch` and `continue` are not known to the interpreter.
 

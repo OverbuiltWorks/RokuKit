@@ -178,6 +178,10 @@ async function runUnitTestsInStaging(
         "source/**/*.brs",
         "tests/**/*.bs",
         "tests/**/*.brs",
+        // What the code under test reads with ReadAsciiFile("pkg:/...").
+        "**/*.{json,txt,csv}",
+        "!{node_modules,dist,out}/**/*",
+        "!{package,package-lock,bsconfig,bslint,tsconfig}.json",
       ],
       copyToStaging: true,
       sourceMap: false,

@@ -192,6 +192,7 @@ async function run(): Promise<void> {
       else screen?.key(m.key, m.press);
     } else if (m.t === "input") {
       for (const p of inputs) p.push(new InputEvent(m.info));
+      if (inputs.length && inputs.every((p) => world.heldUp(p))) world.warn("deep link: Main waits for it, but in this simulator Main goes on only after the running Task has ended. On a device it arrives. Create a roInput in the Task as well to test it here.");
       if (!inputs.length) world.warn("deep link: the channel is running and has no roInput to receive it");
     } else if (m.t === "shot") {
       const { surface, texts } = shot(m.width, m.height);

@@ -183,13 +183,27 @@ export class World {
     this.until(() => this.now() >= until, 1000 / 30);
   }
 
+  /** Every port somebody waits at now, the outermost first. Only the last one can go on. */
+  private readonly waits: MessagePortObject[] = [];
+
+  /** True when whoever waits at this port is held up here by a Task that runs inside that wait. A device has no such limit. */
+  heldUp(port: MessagePortObject): boolean {
+    const at = this.waits.lastIndexOf(port);
+    return at >= 0 && at < this.waits.length - 1;
+  }
+
   waitFor(port: MessagePortObject, ms: number): any {
     if (this.thread === "render") {
       this.warn("wait() was called on the render thread; a device refuses that. Use a Task node.");
       return invalid;
     }
     const thread = this.thread;
-    this.until(() => port.queue.length > 0, ms > 0 ? ms : Infinity);
+    this.waits.push(port);
+    try {
+      this.until(() => port.queue.length > 0, ms > 0 ? ms : Infinity);
+    } finally {
+      this.waits.pop();
+    }
     this.thread = thread;
     return port.queue.shift() ?? invalid;
   }

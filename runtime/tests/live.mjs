@@ -638,6 +638,22 @@ await test("WebSocket server: refuses unmasked, oversized and broken frames and 
   });
 });
 
+await test("unit tests can read the data files of the channel, and a link that a running Task holds up is reported", async () => {
+  const dir = path.join(tmp, "with-data");
+  fs.cpSync(PARTY, dir, { recursive: true, filter: (f) => !/[\\/](dist|node_modules)$/.test(f) });
+  fs.mkdirSync(path.join(dir, "data"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "data/list.json"), '["one","two"]');
+  fs.writeFileSync(path.join(dir, "tests/data.test.bs"), 'sub TestData()\n    assertEqual(ParseJson(ReadAsciiFile("pkg:/data/list.json")).Count(), 2)\nend sub\n');
+  const r = await rk.runUnitTests(dir);
+  assert.ok(r.ok && r.tests.some((t) => t.name === "TestData"), JSON.stringify(r).slice(0, 400));
+  await live(dir, {}, async (tv) => {
+    await tv.advance(1500);
+    await tv.input({ contentid: "x", mediatype: "game" });
+    await tv.advance(500);
+    assert.match(tv.problems().join(" "), /Main goes on only after the running Task has ended/);
+  });
+});
+
 await Promise.all(Array.from({ length: 4 }, async () => { for (let next; (next = queue.shift()); ) await runOne(...next); }));
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`\nSummary: ${passed}/${passed + failures.length} live tests passed`);
