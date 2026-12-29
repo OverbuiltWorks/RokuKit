@@ -94,7 +94,26 @@
                             BorderThickness="0,1,0,0"
                             Padding="14,12">
                         <StackPanel>
-                            <TextBlock Text="OVERBUILT WORKS" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" />
+                            <TextBlock FontSize="10.5" FontWeight="SemiBold">
+                                <Hyperlink x:Name="PublisherLink"
+                                           NavigateUri="https://overbuiltworks.com"
+                                           RequestNavigate="PublisherLink_RequestNavigate"
+                                           ToolTip="https://overbuiltworks.com">
+                                    <Hyperlink.Style>
+                                        <Style TargetType="Hyperlink">
+                                            <Setter Property="Foreground" Value="{StaticResource TextMutedBrush}" />
+                                            <Setter Property="TextDecorations" Value="{x:Null}" />
+                                            <Style.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter Property="Foreground" Value="{StaticResource AccentBrush}" />
+                                                    <Setter Property="TextDecorations" Value="Underline" />
+                                                </Trigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Hyperlink.Style>
+                                    <Run Text="OVERBUILT WORKS" />
+                                </Hyperlink>
+                            </TextBlock>
                             <TextBlock x:Name="SidebarChannelInfo" Text="No channel loaded" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" Margin="0,4,0,0" />
                         </StackPanel>
                     </Border>

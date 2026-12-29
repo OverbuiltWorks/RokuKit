@@ -1,6 +1,6 @@
 # RokuKit (`v0.2.0`)
 
-Local Windows build, simulation, certification audit, and LAN hardware studio for Roku BrighterScript and SceneGraph channels. Published by Overbuilt Works.
+Local Windows build, simulation, certification audit, and LAN hardware studio for Roku BrighterScript and SceneGraph channels. Published by [Overbuilt Works](https://overbuiltworks.com).
 
 ## What It Does
 
@@ -135,4 +135,4 @@ Every MCP path argument (`projectDir`, `outZip`, `outDir`, `zipPath`) must resol
 ## License
 
 MIT — see [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
-Published by Overbuilt Works (`support@overbuiltworks.com`).
+Published by [Overbuilt Works](https://overbuiltworks.com) (`support@overbuiltworks.com`).

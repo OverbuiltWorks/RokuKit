@@ -1,9 +1,13 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Navigation;
 using Microsoft.Win32;
 using RokuKit.App.Services;
 using RokuKit.Core;
@@ -39,6 +43,8 @@ public partial class MainWindow : Window
     // Per-instance scratch folder so two Studio windows never overwrite each other's frames/captures
     private readonly string _framesDir = Path.Combine(Path.GetTempPath(), "RokuKitStudio", $"{Environment.ProcessId}-{Guid.NewGuid():N}");
     private const int MaxSimKeyHistory = 200;
+    private const string DefaultWebsiteUrl = "https://overbuiltworks.com";
+    private readonly string _publisherWebsiteUrl;
     private string? _lastBuiltProjectDir;
 
     private int _simWidth = 1920;
@@ -81,6 +87,10 @@ public partial class MainWindow : Window
 
         PopulateMcpPanel();
         UpdateResolutionButtonStyles();
+
+        _publisherWebsiteUrl = ResolvePublisherWebsiteUrl(_workspaceRoot);
+        PublisherLink.NavigateUri = new Uri(_publisherWebsiteUrl);
+        PublisherLink.ToolTip = _publisherWebsiteUrl;
 
         SourceInitialized += (_, _) => DwmTitleBar.ApplyObsidianDark(this);
         Loaded += MainWindow_Loaded;
@@ -1029,6 +1039,46 @@ public partial class MainWindow : Window
             // Clipboard is locked by another application; never crash the Studio over it
             McpCopyStatus.Text = $"Clipboard is busy ({ex.Message}). Try again.";
         }
+    }
+
+    private void PublisherLink_RequestNavigate(object sender, RequestNavigateEventArgs e)
+    {
+        e.Handled = true;
+        try
+        {
+            Process.Start(new ProcessStartInfo(_publisherWebsiteUrl) { UseShellExecute = true })?.Dispose();
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            StatusText.Text = $"Could not open {_publisherWebsiteUrl}: {ex.Message}";
+        }
+    }
+
+    private static string ResolvePublisherWebsiteUrl(string workspaceRoot)
+    {
+        foreach (var dir in new[] { AppContext.BaseDirectory, workspaceRoot })
+        {
+            if (string.IsNullOrWhiteSpace(dir)) continue;
+            var candidate = Path.Combine(dir, "brand.json");
+            if (!File.Exists(candidate)) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(candidate));
+                if (doc.RootElement.TryGetProperty("website", out var ws) &&
+                    ws.ValueKind == JsonValueKind.String &&
+                    Uri.TryCreate(ws.GetString()?.Trim(), UriKind.Absolute, out var uri) &&
+                    string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(uri.Host, "overbuiltworks.com", StringComparison.OrdinalIgnoreCase))
+                {
+                    return uri.GetLeftPart(UriPartial.Path).TrimEnd('/');
+                }
+            }
+            catch
+            {
+                // Fall back to canonical URL if brand.json cannot be parsed
+            }
+        }
+        return DefaultWebsiteUrl;
     }
 }
 
