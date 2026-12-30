@@ -553,6 +553,7 @@ public partial class MainWindow : Window
 
     private async void ResetSimBtn_Click(object sender, RoutedEventArgs e)
     {
+        if (_isBusy) return;
         _simKeyHistory.Clear();
         _simDeepLink = null;
         await RefreshSimulationAsync();
@@ -560,6 +561,7 @@ public partial class MainWindow : Window
 
     private async void DeepLinkSimBtn_Click(object sender, RoutedEventArgs e)
     {
+        if (_isBusy) return;
         _simKeyHistory.Clear();
         _simDeepLink = ("demo-003", "episode");
         await RefreshSimulationAsync();
@@ -585,6 +587,7 @@ public partial class MainWindow : Window
 
     private async void ResHdBtn_Click(object sender, RoutedEventArgs e)
     {
+        if (_isBusy) return;
         _simWidth = 1280;
         _simHeight = 720;
         UpdateResolutionButtonStyles();
@@ -593,6 +596,7 @@ public partial class MainWindow : Window
 
     private async void ResFhdBtn_Click(object sender, RoutedEventArgs e)
     {
+        if (_isBusy) return;
         _simWidth = 1920;
         _simHeight = 1080;
         UpdateResolutionButtonStyles();
