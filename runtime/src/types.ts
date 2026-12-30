@@ -90,6 +90,9 @@ export type SimActionType =
   | "play"
   | "options"
   | "info"
+  | "replay"
+  | "rewind"
+  | "fastforward"
   | "home"
   | "wait"
   | "deeplink"
@@ -168,14 +171,22 @@ export interface DiscoveredRokuDevice {
   port: number;
   location: string;
   server: string;
-  friendlyName?: string;
+  /** Filled in by describeDevices. */
   modelName?: string;
+  modelNumber?: string;
+  softwareVersion?: string;
+  developerEnabled?: boolean;
+  isTv?: boolean;
+  /** The owner's name for the device. Only when a local screen asked for it. */
+  deviceName?: string;
 }
 
 export interface DeviceInfoResult {
   ok: boolean;
   host: string;
   port: number;
+  /** The owner's name for the device, such as "Living Room TV". Only with localNames, never over MCP or in reports. */
+  deviceName?: string;
   friendlyName: string;
   modelName: string;
   modelNumber: string;

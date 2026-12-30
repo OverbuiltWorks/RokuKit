@@ -50,7 +50,7 @@ All remaining transitive npm dependencies are licensed under MIT or the followin
 
 ## .NET Dependencies (`src/` and `tests/`)
 
-- `src/RokuKit.Core` and `src/RokuKit.App` depend only on the .NET 10 runtime and Windows Desktop (WPF) SDK (MIT) with no third-party NuGet packages.
+- `src/RokuKit.Core` and `src/RokuKit.App` depend only on the .NET 10 runtime, the Windows Desktop (WPF) SDK, and Microsoft's `System.Security.Cryptography.ProtectedData` (9.0.0), all MIT.
 - `tests/RokuKit.Tests` (test-only, not shipped in release binaries):
   - `Microsoft.NET.Test.Sdk` (17.13.0) — MIT
   - `xunit` (2.9.3) — Apache-2.0

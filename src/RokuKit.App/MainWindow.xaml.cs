@@ -5,6 +5,7 @@ using System.IO;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Navigation;
@@ -35,22 +36,16 @@ public sealed record UnitTestRow(
 public partial class MainWindow : Window
 {
     private readonly RuntimeCliBridge _bridge = new();
-    private readonly List<string> _simKeyHistory = [];
     private readonly ObservableCollection<CertRuleRow> _certRows = [];
     private readonly ObservableCollection<UnitTestRow> _testRows = [];
     private readonly string? _initialTab;
     private readonly string _workspaceRoot;
     // Per-instance scratch folder so two Studio windows never overwrite each other's frames/captures
     private readonly string _framesDir = Path.Combine(Path.GetTempPath(), "RokuKitStudio", $"{Environment.ProcessId}-{Guid.NewGuid():N}");
-    private const int MaxSimKeyHistory = 200;
     private const string DefaultWebsiteUrl = "https://overbuiltworks.com";
     private readonly string _publisherWebsiteUrl;
-    private string? _lastBuiltProjectDir;
-
-    private int _simWidth = 1920;
-    private int _simHeight = 1080;
-    private (string ContentId, string MediaType)? _simDeepLink;
-    private string? _lastBuiltZip;
+    private readonly StudioSettingsStore _store = new();
+    private string _openProjectDir = string.Empty;
     private bool _isBusy;
 
     public MainWindow(string? initialTab = null)
@@ -62,16 +57,22 @@ public partial class MainWindow : Window
         CertChecksList.ItemsSource = _certRows;
         TestsList.ItemsSource = _testRows;
 
+        InitializeSimulator();
+        InitializeDevice();
+
         var defaultSample = RuntimeCliBridge.ResolveDefaultSampleChannel();
         _workspaceRoot = TrimTrailingSeparator(
             defaultSample is not null
                 ? Path.GetFullPath(Path.Combine(defaultSample, "..", ".."))
                 : AppContext.BaseDirectory);
 
-        if (!string.IsNullOrWhiteSpace(defaultSample))
+        // The channel of the last time, or the sample.
+        var firstChannel = _store.Settings.LastChannelDir is { } last && File.Exists(Path.Combine(last, "manifest")) ? last : defaultSample;
+        if (!string.IsNullOrWhiteSpace(firstChannel))
         {
-            ProjectPathBox.Text = FormatDisplayPath(defaultSample);
-            UpdateSidebarManifestSummary(defaultSample);
+            _openProjectDir = firstChannel;
+            ProjectPathBox.Text = FormatDisplayPath(firstChannel);
+            UpdateSidebarManifestSummary(firstChannel);
         }
 
         if (!RuntimeCliBridge.IsNodeAvailable(_bridge.NodeExecutable))
@@ -100,6 +101,8 @@ public partial class MainWindow : Window
         {
             DevicePasswordBox.Clear();
             SigningPasswordBox.Clear();
+            DisposeSimulator();
+            DisposeDevice();
             // Kill any in-flight CLI process tree and remove this instance's scratch files
             _bridge.Dispose();
             try
@@ -156,7 +159,7 @@ public partial class MainWindow : Window
         var projectDir = GetProjectDir();
         if (!string.IsNullOrWhiteSpace(projectDir) && Directory.Exists(projectDir))
         {
-            await RefreshSimulationAsync();
+            await StartChannelAsync(StartKind.Fresh);
             if (string.Equals(_initialTab, "cert", StringComparison.OrdinalIgnoreCase))
             {
                 await RunCertCheckAsync();
@@ -206,6 +209,10 @@ public partial class MainWindow : Window
         if (NavMcp.IsChecked == true)
         {
             RefreshMcpConfigText();
+        }
+        if (NavDevice.IsChecked == true)
+        {
+            OnDeviceTabOpened();
         }
     }
 
@@ -357,17 +364,55 @@ public partial class MainWindow : Window
         if (dialog.ShowDialog(this) == true)
         {
             ProjectPathBox.Text = FormatDisplayPath(dialog.FolderName);
-            _simKeyHistory.Clear();
-            _simDeepLink = null;
-            _lastBuiltZip = null;
-            _lastBuiltProjectDir = null;
-            _certRows.Clear();
-            _testRows.Clear();
-            CertEmptyState.Visibility = Visibility.Visible;
-            TestsEmptyState.Visibility = Visibility.Visible;
-            UpdateSidebarManifestSummary(dialog.FolderName);
-            RefreshMcpConfigText();
-            StatusText.Text = $"Selected channel: {Path.GetFileName(dialog.FolderName)}";
+            _ = OpenProjectAsync();
+        }
+    }
+
+    private void ProjectPathBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            _ = OpenProjectAsync();
+        }
+    }
+
+    private void ProjectPathBox_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) => _ = OpenProjectAsync();
+
+    /// <summary>Makes the folder in the path box the open channel: old results go, and the simulator starts the new one.</summary>
+    private async Task OpenProjectAsync()
+    {
+        var dir = GetProjectDir();
+        if (string.Equals(dir, _openProjectDir, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+        if (!File.Exists(Path.Combine(dir, "manifest")))
+        {
+            StatusText.Text = Directory.Exists(dir) ? $"There is no manifest in {dir}. Choose the folder that holds it." : $"Folder not found: {dir}";
+            return;
+        }
+        _openProjectDir = dir;
+        _certRows.Clear();
+        _testRows.Clear();
+        CertEmptyState.Visibility = Visibility.Visible;
+        TestsEmptyState.Visibility = Visibility.Visible;
+        CertPassCount.Text = CertWarnCount.Text = CertErrorCount.Text = "0";
+        CertZipSizeText.Text = "-";
+        TestsTotalCount.Text = TestsPassedCount.Text = TestsFailedCount.Text = TestsAssertionsCount.Text = "0";
+        TestsOutputBox.Clear();
+        UpdateSidebarManifestSummary(dir);
+        RefreshMcpConfigText();
+        _store.Settings.LastChannelDir = dir;
+        SaveSettings();
+        await StartChannelAsync(StartKind.Fresh);
+    }
+
+    private void SaveSettings()
+    {
+        if (_store.Save() is { } why)
+        {
+            StatusText.Text = $"Could not save the Studio's settings: {why}";
         }
     }
 
@@ -388,8 +433,6 @@ public partial class MainWindow : Window
             var res = await _bridge.BuildChannelAsync(projectDir, outZip);
             if (res.Ok)
             {
-                _lastBuiltZip = res.OutputZip;
-                _lastBuiltProjectDir = projectDir;
                 var kb = res.SizeBytes / 1024.0;
                 StatusText.Text = $"Built {Path.GetFileName(res.OutputZip)} ({FormatCount(res.FileCount, "file", "files")}, {kb:F1} KB) in {res.DurationMs} ms";
                 AppendSimLog($"[BUILD] Packed {FormatCount(res.FileCount, "file", "files")} ({kb:F1} KB) -> {res.OutputZip}");
@@ -398,6 +441,10 @@ public partial class MainWindow : Window
             {
                 StatusText.Text = $"Build failed: {res.Error}";
                 AppendSimLog($"[BUILD FAIL] {res.Error}");
+                foreach (var d in res.Diagnostics.Where(d => d.Severity == "error").Take(20))
+                {
+                    AppendSimLog($"  {d.File}:{d.Line} {d.Message}");
+                }
             }
         }
         catch (Exception ex)
@@ -545,28 +592,6 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void LaunchSimBtn_Click(object sender, RoutedEventArgs e)
-    {
-        NavSim.IsChecked = true;
-        await RefreshSimulationAsync();
-    }
-
-    private async void ResetSimBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_isBusy) return;
-        _simKeyHistory.Clear();
-        _simDeepLink = null;
-        await RefreshSimulationAsync();
-    }
-
-    private async void DeepLinkSimBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_isBusy) return;
-        _simKeyHistory.Clear();
-        _simDeepLink = ("demo-003", "episode");
-        await RefreshSimulationAsync();
-    }
-
     private void UpdateResolutionButtonStyles()
     {
         var accent = (Brush)FindResource("AccentBrush");
@@ -585,116 +610,6 @@ public partial class MainWindow : Window
         ResFhdBtn.Foreground = !isHd ? accent : primaryText;
     }
 
-    private async void ResHdBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_isBusy) return;
-        _simWidth = 1280;
-        _simHeight = 720;
-        UpdateResolutionButtonStyles();
-        await RefreshSimulationAsync();
-    }
-
-    private async void ResFhdBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_isBusy) return;
-        _simWidth = 1920;
-        _simHeight = 1080;
-        UpdateResolutionButtonStyles();
-        await RefreshSimulationAsync();
-    }
-
-    private async void RemoteKey_Click(object sender, RoutedEventArgs e)
-    {
-        if (_isBusy || sender is not Button btn || btn.Tag is not string key) return;
-        if (string.Equals(key, "Home", StringComparison.OrdinalIgnoreCase))
-        {
-            _simKeyHistory.Clear();
-            _simDeepLink = null;
-        }
-        else
-        {
-            _simKeyHistory.Add(key);
-            if (_simKeyHistory.Count > MaxSimKeyHistory)
-            {
-                _simKeyHistory.RemoveRange(0, _simKeyHistory.Count - MaxSimKeyHistory);
-            }
-        }
-        await RefreshSimulationAsync();
-    }
-
-    private async Task RefreshSimulationAsync()
-    {
-        if (_isBusy) return;
-        var projectDir = GetProjectDir();
-        if (!Directory.Exists(projectDir))
-        {
-            StatusText.Text = "Select a valid channel project folder first.";
-            return;
-        }
-
-        SetBusy(true, $"Rendering {_simWidth}x{_simHeight} SceneGraph frame...");
-        try
-        {
-            var outDir = _framesDir;
-            var res = await _bridge.RunSimulationAsync(projectDir, _simKeyHistory, outDir, _simWidth, _simHeight, deepLink: _simDeepLink);
-            if (res.Ok && res.Screenshots.Count > 0 && File.Exists(res.Screenshots[^1]))
-            {
-                var framePath = res.Screenshots[^1];
-                SimViewportImage.Source = await Task.Run(() => LoadBitmapNoLock(framePath));
-                SimPlaceholderText.Visibility = Visibility.Collapsed;
-                SimTelemetryText.Text = $"{res.ChannelTitle}  |  {res.Width}x{res.Height}  |  View: {res.FinalState.ActiveView}  |  Status: {res.FinalState.StatusBanner}";
-                UpdateSidebarManifestSummary(projectDir);
-
-                var lines = res.Steps.Select(s => $"#{s.Index + 1} [{s.Action}] {s.Detail}");
-                SimLogBox.Text = string.Join(Environment.NewLine, lines);
-                foreach (var problem in res.Problems.Concat(res.Layout))
-                {
-                    AppendSimLog($"[WARN] {problem}");
-                }
-                StatusText.Text = $"Simulator ready ({res.Width}x{res.Height}, {res.DurationMs} ms)";
-            }
-            else
-            {
-                StatusText.Text = $"Simulation failed: {res.Error ?? "no frame rendered"}";
-                AppendSimLog($"[SIM ERROR] {res.Error}");
-            }
-        }
-        catch (Exception ex)
-        {
-            StatusText.Text = $"Simulation error: {ex.Message}";
-            AppendSimLog($"[SIM ERROR] {ex.Message}");
-        }
-        finally
-        {
-            SetBusy(false, StatusText.Text);
-        }
-    }
-
-    private async void ContactSheetBtn_Click(object sender, RoutedEventArgs e)
-    {
-        await RunIntoViewportAsync("Rendering contact sheet...", async projectDir =>
-        {
-            var res = await _bridge.RunSimulationAsync(projectDir, _simKeyHistory, _framesDir, 1920, 1080, contactSheet: true, deepLink: _simDeepLink);
-            var lines = res.Steps.Select(s => $"#{s.Index + 1} [{s.Action}] {s.Detail}").Concat(res.Problems.Concat(res.Layout).Select(p => $"[WARN] {p}"));
-            return (res.Ok, res.ContactSheets, lines, $"Contact sheet: {FormatCount(res.Screenshots.Count, "screen", "screens")} ({res.DurationMs} ms)", res.Error);
-        });
-    }
-
-    private async void PartyTestBtn_Click(object sender, RoutedEventArgs e)
-    {
-        await RunIntoViewportAsync("Running party test with virtual phones...", async projectDir =>
-        {
-            var script = RuntimeCliBridge.FindPartyScript(projectDir);
-            if (script is null)
-            {
-                return (false, new List<string>(), Array.Empty<string>(), string.Empty, "No tests/party.json found in this channel. See docs/PARTY-PROTOCOL.md or samples/party-channel.");
-            }
-            var res = await _bridge.RunPartyTestAsync(projectDir, script, Path.Combine(_framesDir, "party"));
-            var lines = res.Steps.Select(s => $"#{s.Index + 1} [{(s.Ok ? "OK" : "FAIL")}] {s.Action}: {s.Detail}").Concat(res.Problems.Concat(res.Layout).Select(p => $"[WARN] {p}"));
-            return (res.Ok, res.Sheets, lines, $"Party test passed: {FormatCount(res.Steps.Count, "step", "steps")}, room {res.Code} ({res.DurationMs} ms)", res.Error);
-        });
-    }
-
     /// <summary>Runs a simulation command that produces contact-sheet frames and renders the first page in the viewport.</summary>
     private async Task RunIntoViewportAsync(string busyText, Func<string, Task<(bool Ok, List<string> Pages, IEnumerable<string> Lines, string Done, string? Error)>> work)
     {
@@ -709,13 +624,12 @@ public partial class MainWindow : Window
         try
         {
             var (ok, pages, lines, done, error) = await work(projectDir);
-            SimLogBox.Text = string.Join(Environment.NewLine, lines);
+            foreach (var line in lines) AppendSimLog(line);
             if (pages.Count > 0 && File.Exists(pages[0]))
             {
                 var firstPage = pages[0];
-                SimViewportImage.Source = await Task.Run(() => LoadBitmapNoLock(firstPage));
-                SimPlaceholderText.Visibility = Visibility.Collapsed;
-                SimTelemetryText.Text = $"Contact sheet  |  1920x1080{(pages.Count > 1 ? $"  |  page 1 of {pages.Count}" : string.Empty)}";
+                ShowPage(await Task.Run(() => LoadBitmapNoLock(firstPage)));
+                SimTelemetryText.Text = $"Contact sheet{(pages.Count > 1 ? $", page 1 of {pages.Count}" : string.Empty)}. Press any remote key to go back to the running channel.";
             }
             StatusText.Text = ok ? done : $"Failed: {error}";
             if (!ok) AppendSimLog($"[ERROR] {error}");
@@ -742,322 +656,6 @@ public partial class MainWindow : Window
         bmp.EndInit();
         bmp.Freeze();
         return bmp;
-    }
-
-    private void AppendSimLog(string line)
-    {
-        SimLogBox.Text = string.IsNullOrWhiteSpace(SimLogBox.Text)
-            ? line
-            : $"{SimLogBox.Text}{Environment.NewLine}{line}";
-        SimLogBox.ScrollToEnd();
-    }
-
-    private void AppendDeviceLog(string line)
-    {
-        DeviceConsoleBox.Text = string.IsNullOrWhiteSpace(DeviceConsoleBox.Text)
-            ? line
-            : $"{DeviceConsoleBox.Text}{Environment.NewLine}{line}";
-        DeviceConsoleBox.ScrollToEnd();
-    }
-
-    private bool TryGetDevicePorts(out int ecpPort, out int devPort, out int telnetPort)
-    {
-        var ok1 = int.TryParse(DeviceEcpPortBox.Text.Trim(), out ecpPort) && LanHostValidator.IsValidPort(ecpPort);
-        var ok2 = int.TryParse(DeviceDevPortBox.Text.Trim(), out devPort) && LanHostValidator.IsValidPort(devPort);
-        var ok3 = int.TryParse(DeviceTelnetPortBox.Text.Trim(), out telnetPort) && LanHostValidator.IsValidPort(telnetPort);
-        return ok1 && ok2 && ok3;
-    }
-
-    private async void DiscoverLanBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_isBusy) return;
-        SetBusy(true, "Scanning local LAN via SSDP (roku:ecp)...");
-        try
-        {
-            var res = await _bridge.DiscoverDevicesAsync(2000);
-            if (res.Devices.Count == 0)
-            {
-                AppendDeviceLog("[SSDP] No Roku devices replied on LAN. Verify Roku is powered on and on the same subnet.");
-                StatusText.Text = "SSDP discovery finished (0 devices found)";
-            }
-            else
-            {
-                DeviceHostBox.Text = res.Devices[0].Ip;
-                DeviceEcpPortBox.Text = res.Devices[0].Port.ToString();
-                foreach (var d in res.Devices)
-                {
-                    AppendDeviceLog($"[SSDP] Found Roku at {d.Ip}:{d.Port} ({d.Server})");
-                }
-                StatusText.Text = $"Discovered {FormatCount(res.Devices.Count, "Roku device", "Roku devices")} on LAN";
-            }
-        }
-        catch (Exception ex)
-        {
-            AppendDeviceLog($"[SSDP ERROR] {ex.Message}");
-            StatusText.Text = "SSDP discovery failed";
-        }
-        finally
-        {
-            SetBusy(false, StatusText.Text);
-        }
-    }
-
-    private async void DeviceInfoBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_isBusy) return;
-        if (!TryGetDevicePorts(out var ecpPort, out _, out _))
-        {
-            AppendDeviceLog("[ERROR] Invalid port number.");
-            return;
-        }
-        var host = DeviceHostBox.Text.Trim();
-        var check = LanHostValidator.Validate(host);
-        if (!check.IsAllowed)
-        {
-            AppendDeviceLog($"[BLOCKED] {check.ErrorMessage}");
-            StatusText.Text = check.ErrorMessage ?? "Blocked host";
-            return;
-        }
-
-        SetBusy(true, $"Querying ECP device info on {check.NormalizedHost}:{ecpPort}...");
-        try
-        {
-            var info = await _bridge.GetDeviceInfoAsync(check.NormalizedHost, ecpPort);
-            if (info.Ok)
-            {
-                var summary = $"{info.FriendlyName} ({info.modelOrFallback()})  |  OS {info.SoftwareVersion}  |  UI {info.UiResolution}  |  DevMode={(info.DeveloperEnabled ? "Enabled" : "Off")}";
-                DeviceSummaryText.Text = summary;
-                AppendDeviceLog($"[ECP INFO] {summary}");
-                StatusText.Text = $"Connected to {info.FriendlyName}";
-            }
-            else
-            {
-                AppendDeviceLog($"[ECP ERROR] {info.Error}");
-                StatusText.Text = $"Device info failed: {info.Error}";
-            }
-        }
-        catch (Exception ex)
-        {
-            AppendDeviceLog($"[ECP ERROR] {ex.Message}");
-        }
-        finally
-        {
-            SetBusy(false, StatusText.Text);
-        }
-    }
-
-    private async void DeviceSideloadBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_isBusy) return;
-        if (!TryGetDevicePorts(out _, out var devPort, out _)) return;
-        var host = DeviceHostBox.Text.Trim();
-        var check = LanHostValidator.Validate(host);
-        if (!check.IsAllowed)
-        {
-            AppendDeviceLog($"[BLOCKED] {check.ErrorMessage}");
-            return;
-        }
-        var pass = DevicePasswordBox.Password;
-        if (string.IsNullOrEmpty(pass))
-        {
-            AppendDeviceLog("[AUTH] Enter your Roku developer password first (never saved to disk).");
-            return;
-        }
-
-        SetBusy(true, $"Building & sideloading channel to {check.NormalizedHost}...");
-        try
-        {
-            var projectDir = GetProjectDir();
-            var zipPath = _lastBuiltZip;
-            // Never sideload a stale zip that was built from a different project than the one selected now
-            if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath)
-                || !string.Equals(_lastBuiltProjectDir, projectDir, StringComparison.OrdinalIgnoreCase))
-            {
-                if (!Directory.Exists(projectDir))
-                {
-                    AppendDeviceLog("[BUILD FAIL] Select a valid channel project folder first.");
-                    return;
-                }
-                var built = await _bridge.BuildChannelAsync(projectDir);
-                if (!built.Ok)
-                {
-                    AppendDeviceLog($"[BUILD FAIL] {built.Error}");
-                    return;
-                }
-                zipPath = built.OutputZip;
-                _lastBuiltZip = zipPath;
-                _lastBuiltProjectDir = projectDir;
-            }
-
-            var res = await _bridge.InstallZipAsync(check.NormalizedHost, zipPath, pass, devPort);
-            AppendDeviceLog(res.Ok ? $"[SIDELOAD] {res.Message}" : $"[SIDELOAD ERROR] {res.Error}");
-            StatusText.Text = res.Ok ? res.Message : $"Sideload failed: {res.Error}";
-        }
-        catch (Exception ex)
-        {
-            AppendDeviceLog($"[SIDELOAD ERROR] {ex.Message}");
-        }
-        finally
-        {
-            SetBusy(false, StatusText.Text);
-        }
-    }
-
-    private async void DeviceScreenshotBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_isBusy) return;
-        if (!TryGetDevicePorts(out _, out var devPort, out _)) return;
-        var host = DeviceHostBox.Text.Trim();
-        var check = LanHostValidator.Validate(host);
-        if (!check.IsAllowed)
-        {
-            AppendDeviceLog($"[BLOCKED] {check.ErrorMessage}");
-            return;
-        }
-        var pass = DevicePasswordBox.Password;
-        if (string.IsNullOrEmpty(pass))
-        {
-            AppendDeviceLog("[AUTH] Enter your Roku developer password to grab a device screenshot.");
-            return;
-        }
-
-        SetBusy(true, $"Capturing screenshot from {check.NormalizedHost}...");
-        try
-        {
-            var outPath = Path.Combine(_framesDir, "device-capture.jpg");
-            var res = await _bridge.CaptureDeviceScreenshotAsync(check.NormalizedHost, outPath, pass, devPort);
-            if (res.Ok && File.Exists(outPath))
-            {
-                DeviceScreenshotImage.Source = await Task.Run(() => LoadBitmapNoLock(outPath));
-                DeviceScreenshotHint.Visibility = Visibility.Collapsed;
-                AppendDeviceLog($"[SCREENSHOT] {res.Message}");
-                StatusText.Text = res.Message;
-            }
-            else
-            {
-                AppendDeviceLog($"[SCREENSHOT ERROR] {res.Error}");
-                StatusText.Text = $"Screenshot failed: {res.Error}";
-            }
-        }
-        catch (Exception ex)
-        {
-            AppendDeviceLog($"[SCREENSHOT ERROR] {ex.Message}");
-        }
-        finally
-        {
-            SetBusy(false, StatusText.Text);
-        }
-    }
-
-    private async void DeviceLogsBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_isBusy) return;
-        if (!TryGetDevicePorts(out _, out _, out var telnetPort)) return;
-        var host = DeviceHostBox.Text.Trim();
-        var check = LanHostValidator.Validate(host);
-        if (!check.IsAllowed)
-        {
-            AppendDeviceLog($"[BLOCKED] {check.ErrorMessage}");
-            return;
-        }
-
-        SetBusy(true, $"Reading bounded Telnet debug console ({check.NormalizedHost}:{telnetPort})...");
-        try
-        {
-            var res = await _bridge.ReadTelnetLogsAsync(check.NormalizedHost, telnetPort, 2500, 150);
-            if (res.Ok && res.Lines is not null)
-            {
-                AppendDeviceLog($"--- Telnet :8085 ({res.Lines.Count} lines) ---");
-                foreach (var line in res.Lines)
-                {
-                    AppendDeviceLog(line);
-                }
-                StatusText.Text = res.Message;
-            }
-            else
-            {
-                AppendDeviceLog($"[TELNET ERROR] {res.Error}");
-                StatusText.Text = $"Telnet log capture failed: {res.Error}";
-            }
-        }
-        catch (Exception ex)
-        {
-            AppendDeviceLog($"[TELNET ERROR] {ex.Message}");
-        }
-        finally
-        {
-            SetBusy(false, StatusText.Text);
-        }
-    }
-
-    private async void DevicePackageBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_isBusy) return;
-        if (!TryGetDevicePorts(out _, out var devPort, out _)) return;
-        var host = DeviceHostBox.Text.Trim();
-        var check = LanHostValidator.Validate(host);
-        if (!check.IsAllowed)
-        {
-            AppendDeviceLog($"[BLOCKED] {check.ErrorMessage}");
-            return;
-        }
-        var devPass = DevicePasswordBox.Password;
-        var signPass = SigningPasswordBox.Password;
-        if (string.IsNullOrEmpty(devPass) || string.IsNullOrEmpty(signPass))
-        {
-            AppendDeviceLog("[AUTH] Both developer password and hardware signing password are required to package a signed .pkg.");
-            return;
-        }
-
-        SetBusy(true, $"Requesting hardware-signed .pkg from {check.NormalizedHost}...");
-        try
-        {
-            var projectDir = GetProjectDir();
-            var appName = Path.GetFileName(projectDir.TrimEnd('\\', '/'));
-            if (string.IsNullOrWhiteSpace(appName)) appName = "RokuChannel";
-            var outPkg = Path.Combine(Directory.Exists(projectDir) ? Path.Combine(projectDir, "dist") : Path.GetTempPath(), $"{appName}.pkg");
-
-            var res = await _bridge.PackageSignedAsync(check.NormalizedHost, appName, outPkg, devPass, signPass, devPort);
-            AppendDeviceLog(res.Ok ? $"[PACKAGE] {res.Message}" : $"[PACKAGE ERROR] {res.Error}");
-            StatusText.Text = res.Ok ? res.Message : $"Packaging failed: {res.Error}";
-        }
-        catch (Exception ex)
-        {
-            AppendDeviceLog($"[PACKAGE ERROR] {ex.Message}");
-        }
-        finally
-        {
-            SetBusy(false, StatusText.Text);
-        }
-    }
-
-    private async void LanRemoteKey_Click(object sender, RoutedEventArgs e)
-    {
-        if (_isBusy || sender is not Button btn || btn.Tag is not string key) return;
-        if (!TryGetDevicePorts(out var ecpPort, out _, out _)) return;
-        var host = DeviceHostBox.Text.Trim();
-        var check = LanHostValidator.Validate(host);
-        if (!check.IsAllowed)
-        {
-            AppendDeviceLog($"[BLOCKED] {check.ErrorMessage}");
-            return;
-        }
-
-        SetBusy(true, $"Sending LAN ECP key '{key}'...");
-        try
-        {
-            var res = await _bridge.SendDeviceKeypressAsync(check.NormalizedHost, key, ecpPort);
-            AppendDeviceLog(res.Ok ? $"[ECP KEY] {res.Message}" : $"[ECP KEY ERROR] {res.Error}");
-            StatusText.Text = res.Ok ? res.Message : $"Keypress failed: {res.Error}";
-        }
-        catch (Exception ex)
-        {
-            AppendDeviceLog($"[ECP KEY ERROR] {ex.Message}");
-        }
-        finally
-        {
-            SetBusy(false, StatusText.Text);
-        }
     }
 
     private void CopyMcpConfigBtn_Click(object sender, RoutedEventArgs e)
@@ -1114,13 +712,5 @@ public partial class MainWindow : Window
             }
         }
         return DefaultWebsiteUrl;
-    }
-}
-
-internal static class DeviceInfoExtensions
-{
-    public static string modelOrFallback(this DeviceInfoDto info)
-    {
-        return string.IsNullOrWhiteSpace(info.ModelName) ? "Roku" : info.ModelName;
     }
 }

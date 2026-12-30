@@ -69,7 +69,7 @@ const TOOL_DEFINITIONS = [
         projectDir: { type: "string", description: "Path to the Roku channel project directory." },
         steps: {
           type: "array",
-          description: "Array of remote/assertion steps (up, down, left, right, select, back, play, options, info, wait, screenshot, assert-text).",
+          description: "Array of remote/assertion steps (up, down, left, right, select, back, play, options, info, replay, rewind, fastforward, home, deeplink, wait, screenshot, assert-text).",
           items: { type: "object" },
         },
         outDir: { type: "string", description: "Directory where screenshot PNG frames are written." },

@@ -3,6 +3,7 @@ import { buildChannel } from "./builder";
 import { checkChannel } from "./checker";
 import {
   captureDeviceScreenshot,
+  describeDevices,
   discoverRokuDevices,
   getDeviceInfo,
   installChannelOnDevice,
@@ -15,6 +16,7 @@ import { runCastCli } from "./cast";
 import { startMcpServer } from "./mcp";
 import { LocalNetOptions, parseMapHost } from "./netBroker";
 import { runPartyTest } from "./party";
+import { serveSimulator } from "./serveSim";
 import { installSdk, SDK_PARTS } from "./sdkFiles";
 import { runChannelSimulation } from "./simulator";
 import { runUnitTests } from "./tester";
@@ -100,11 +102,12 @@ function printHelp(): void {
     "  rokukit check <projectDir> [--json]",
     "  rokukit test <projectDir> [--json]",
     "  rokukit run <projectDir> [--script <actions.json>] [--out-dir <dir>] [--width 1920] [--height 1080] [--contact-sheet] [--engine live|model] [--allow-local-net] [--map-host <name>=http://127.0.0.1:<port>] [--json]",
+    "  rokukit serve-sim [--allow-local-net] [--map-host <name>=http://127.0.0.1:<port>]   (one running channel, JSON lines on stdin/stdout)",
     "  rokukit party-test <projectDir> --script <party.json> [--relay http://127.0.0.1:<port>] [--out-dir <dir>] [--width 1920] [--height 1080] [--json]",
     `  rokukit sdk <projectDir> [--parts ${Object.keys(SDK_PARTS).join(",")}] [--check] [--json]`,
     "  rokukit cast --test-pattern [--size 1280x720] [--fps 30] [--input <ffmpeg args>] [--name <label>]",
-    "  rokukit device discover [--timeout 2500] [--json]",
-    "  rokukit device info --host <ip> [--port 8060] [--json]",
+    "  rokukit device discover [--timeout 2500] [--details] [--local-names] [--json]",
+    "  rokukit device info --host <ip> [--port 8060] [--local-names] [--json]",
     "  rokukit device keypress --host <ip> --key <key> [--port 8060] [--json]",
     "  rokukit device launch --host <ip> [--app dev] [--content-id <id>] [--media-type <type>] [--port 8060] [--json]",
     "  rokukit device install --host <ip> --zip <file.zip> [--password <pass>] [--user rokudev] [--port 80] [--json]",
@@ -134,6 +137,13 @@ async function main(): Promise<void> {
   if (command === "mcp") {
     await startMcpServer();
     return;
+  }
+
+  if (command === "serve-sim") {
+    // Only the protocol goes to stdout.
+    console.log = console.info = console.debug = console.warn = console.trace = console.error;
+    await serveSimulator({ input: process.stdin, output: process.stdout, net: netFlags(flags) });
+    process.exit(0);
   }
 
   if (command === "build") {
@@ -262,13 +272,16 @@ async function main(): Promise<void> {
   if (command === "device") {
     const sub = positionals[0];
     if (sub === "discover") {
-      const devices = await discoverRokuDevices(flagNum(flags, "timeout") ?? 2500);
+      const localNames = Boolean(flags["local-names"]);
+      const found = await discoverRokuDevices(flagNum(flags, "timeout") ?? 2500);
+      const devices = flags.details || localNames ? await describeDevices(found, { localNames }) : found;
       if (asJson) {
         process.stdout.write(`${JSON.stringify({ ok: true, devices }, null, 2)}\n`);
       } else {
         process.stdout.write(`Discovered ${devices.length} Roku ${devices.length === 1 ? "device" : "devices"}\n`);
         for (const d of devices) {
-          process.stdout.write(`  ${d.ip}:${d.port} (${d.server})\n`);
+          const name = [d.deviceName, d.modelName].filter(Boolean).join(", ");
+          process.stdout.write(`  ${d.ip}:${d.port} (${name || d.server})\n`);
         }
       }
       process.exit(0);
@@ -277,12 +290,12 @@ async function main(): Promise<void> {
     const host = flagStr(flags, "host") || positionals[1] || "";
 
     if (sub === "info") {
-      const result = await getDeviceInfo(host, flagNum(flags, "port") ?? 8060);
+      const result = await getDeviceInfo(host, flagNum(flags, "port") ?? 8060, { localNames: Boolean(flags["local-names"]) });
       if (asJson) {
         process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       } else if (result.ok) {
         process.stdout.write(
-          `${result.friendlyName} (${result.modelName}) | OS ${result.softwareVersion} | UI ${result.uiResolution} | DevMode=${result.developerEnabled}\n`
+          `${result.deviceName || result.friendlyName} (${result.modelName}) | OS ${result.softwareVersion} | UI ${result.uiResolution} | DevMode=${result.developerEnabled}\n`
         );
       } else {
         process.stderr.write(`Error: ${result.error}\n`);

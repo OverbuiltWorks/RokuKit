@@ -83,6 +83,9 @@ public static partial class RemoteKeyValidator
             "Play" => "play",
             "Options" => "options",
             "Info" => "info",
+            "InstantReplay" => "replay",
+            "Rev" => "rewind",
+            "Fwd" => "fastforward",
             "Home" => "home",
             _ => string.Empty,
         };

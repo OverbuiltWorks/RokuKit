@@ -277,9 +277,20 @@ public sealed partial class RuntimeCliBridge : IDisposable
         return RunJsonAsync<PartyRunResultDto>(args, null, TimeSpan.FromMinutes(10), ct);
     }
 
-    public async Task<SimRunResultDto> RunSimulationAsync(
+    public Task<SimRunResultDto> RunSimulationAsync(
         string projectDir,
         IReadOnlyList<string> keySequence,
+        string outDir,
+        int width = 1280,
+        int height = 720,
+        bool contactSheet = false,
+        CancellationToken ct = default,
+        (string ContentId, string MediaType)? deepLink = null)
+        => RunSimulationAsync(projectDir, [.. keySequence.Select(k => new SimAction(k))], outDir, width, height, contactSheet, ct, deepLink);
+
+    public async Task<SimRunResultDto> RunSimulationAsync(
+        string projectDir,
+        IReadOnlyList<SimAction> actions,
         string outDir,
         int width = 1280,
         int height = 720,
@@ -297,16 +308,20 @@ public sealed partial class RuntimeCliBridge : IDisposable
                 ["mediaType"] = dl.MediaType,
             });
         }
-        foreach (var rawKey in keySequence.Take(contactSheet ? MaxContactSheetKeys : 450))
+        foreach (var item in actions.Take(contactSheet ? MaxContactSheetKeys : 450))
         {
-            if (RemoteKeyValidator.TryNormalizeSimulatorAction(rawKey, out var action))
+            SimAction? step = item.Action == "deeplink" ? item
+                : RemoteKeyValidator.TryNormalizeSimulatorAction(item.Action, out var key) ? new SimAction(key)
+                : null;
+            if (step is null)
             {
-                if (contactSheet)
-                {
-                    steps.Add(Screenshot($"{steps.Count / 2 + 1:00}-before-{action}.png"));
-                }
-                steps.Add(new Dictionary<string, object> { ["action"] = action });
+                continue;
             }
+            if (contactSheet)
+            {
+                steps.Add(Screenshot($"{steps.Count / 2 + 1:00}-before-{step.Action}.png"));
+            }
+            steps.Add(step.ToStep());
         }
         steps.Add(Screenshot("live-frame.png"));
 
@@ -348,12 +363,13 @@ public sealed partial class RuntimeCliBridge : IDisposable
         }
     }
 
+    /// <summary>Finds Rokus in the local network, with their names, models and developer mode, for the Studio's device cards.</summary>
     public Task<DiscoverResultDto> DiscoverDevicesAsync(int timeoutMs = 2000, CancellationToken ct = default)
     {
         return RunJsonAsync<DiscoverResultDto>(
-            ["device", "discover", Opt("timeout", Math.Clamp(timeoutMs, 300, 10000).ToString(System.Globalization.CultureInfo.InvariantCulture)), "--json"],
+            ["device", "discover", Opt("timeout", Math.Clamp(timeoutMs, 300, 10000).ToString(System.Globalization.CultureInfo.InvariantCulture)), "--details", "--local-names", "--json"],
             null,
-            TimeSpan.FromSeconds(15),
+            TimeSpan.FromSeconds(20),
             ct);
     }
 
@@ -365,7 +381,7 @@ public sealed partial class RuntimeCliBridge : IDisposable
             return Task.FromResult(new DeviceInfoDto { Ok = false, Host = host, Port = port, Error = validation.ErrorMessage ?? "Invalid port." });
         }
         return RunJsonAsync<DeviceInfoDto>(
-            ["device", "info", Opt("host", validation.NormalizedHost), Opt("port", port.ToString(System.Globalization.CultureInfo.InvariantCulture)), "--json"],
+            ["device", "info", Opt("host", validation.NormalizedHost), Opt("port", port.ToString(System.Globalization.CultureInfo.InvariantCulture)), "--local-names", "--json"],
             null,
             TimeSpan.FromSeconds(15),
             ct);

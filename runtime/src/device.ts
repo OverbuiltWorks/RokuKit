@@ -3,6 +3,7 @@ import * as dgram from "dgram";
 import * as fs from "fs";
 import * as http from "http";
 import * as net from "net";
+import * as os from "os";
 import * as path from "path";
 import { assertSafeOutputPath, redactSecrets, resolveLanHost, validateLanHost, validatePort } from "./security";
 import { DeviceActionResult, DeviceInfoResult, DiscoveredRokuDevice } from "./types";
@@ -550,8 +551,35 @@ function buildMultipartForm(
 }
 
 function extractXmlTag(xml: string, tag: string): string {
-  const m = xml.match(new RegExp(`<${tag}[^>]*>([^<]*)</${tag}>`, "i"));
-  return m ? m[1].trim() : "";
+  const m = xml.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([^<]*)</${tag}>`, "i"));
+  return m ? decodeXml(m[1]).trim() : "";
+}
+/** "Kid&apos;s Room" is Kid's Room. */
+function decodeXml(text: string): string {
+  const named: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+  return text.replace(/&(?:#x([0-9a-f]{1,6})|#(\d{1,7})|(amp|lt|gt|quot|apos));/gi, (all, hex, dec, name) => {
+    if (name) return named[name.toLowerCase()];
+    const code = hex ? parseInt(hex, 16) : Number(dec);
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : all;
+  });
+}
+
+/** Asks every found device what it is, all at once. One that does not answer stays in the list as it was. */
+export async function describeDevices(devices: readonly DiscoveredRokuDevice[], options: { localNames?: boolean } = {}): Promise<DiscoveredRokuDevice[]> {
+  return Promise.all(
+    devices.map(async (d) => {
+      const info = await getDeviceInfo(d.ip, d.port, { ...options, timeoutMs: 3000 });
+      if (!info.ok) return d;
+      const { modelName, modelNumber, softwareVersion, developerEnabled, isTv, deviceName } = info;
+      return { ...d, modelName, modelNumber, softwareVersion, developerEnabled, isTv, ...(deviceName ? { deviceName } : {}) };
+    })
+  );
+}
+
+/** This computer's addresses in its networks. Windows would otherwise ask only one of them, often a virtual adapter's. */
+function lanAddresses(): string[] {
+  const out = Object.values(os.networkInterfaces()).flatMap((list) => (list ?? []).filter((a) => a.family === "IPv4" && !a.internal).map((a) => a.address));
+  return out.length ? out : ["0.0.0.0"];
 }
 
 export async function discoverRokuDevices(timeoutMs = 2500): Promise<DiscoveredRokuDevice[]> {
@@ -559,28 +587,27 @@ export async function discoverRokuDevices(timeoutMs = 2500): Promise<DiscoveredR
   const devices = new Map<string, DiscoveredRokuDevice>();
 
   return new Promise((resolve) => {
-    const socket = dgram.createSocket({ type: "udp4", reuseAddr: true });
+    const sockets = new Set<dgram.Socket>();
     let closed = false;
 
-    const finish = () => {
-      if (closed) return;
-      closed = true;
+    const drop = (socket: dgram.Socket) => {
+      if (!sockets.delete(socket)) return;
       try {
         socket.close();
       } catch {
         // ignore close errors
       }
+    };
+    const finish = () => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(timer);
+      for (const s of [...sockets]) drop(s);
       resolve(Array.from(devices.values()));
     };
-
     const timer = setTimeout(finish, safeTimeout);
 
-    socket.on("error", () => {
-      clearTimeout(timer);
-      finish();
-    });
-
-    socket.on("message", (msg, rinfo) => {
+    const hear = (msg: Buffer, rinfo: dgram.RemoteInfo) => {
       const text = msg.toString("utf8");
       if (!/roku:ecp/i.test(text) && !/Roku/i.test(text)) {
         return;
@@ -615,7 +642,7 @@ export async function discoverRokuDevices(timeoutMs = 2500): Promise<DiscoveredR
           server: redactSecrets((srvMatch ? srvMatch[1].trim() : "Roku ECP").slice(0, 128), []),
         });
       }
-    });
+    };
 
     const probe = Buffer.from(
       [
@@ -630,18 +657,37 @@ export async function discoverRokuDevices(timeoutMs = 2500): Promise<DiscoveredR
       "utf8"
     );
 
-    socket.bind(0, () => {
-      try {
-        socket.send(probe, 0, probe.length, 1900, "239.255.255.250");
-      } catch {
-        clearTimeout(timer);
-        finish();
-      }
-    });
+    for (const address of lanAddresses()) {
+      const socket = dgram.createSocket({ type: "udp4", reuseAddr: true });
+      sockets.add(socket);
+      // One adapter that is down must not end the search on the others.
+      socket.on("error", () => {
+        drop(socket);
+        if (!sockets.size) finish();
+      });
+      socket.on("message", hear);
+      const ask = () => {
+        if (sockets.has(socket)) socket.send(probe, 0, probe.length, 1900, "239.255.255.250", () => {});
+      };
+      socket.bind(0, address, () => {
+        try {
+          if (address !== "0.0.0.0") socket.setMulticastInterface(address);
+        } catch {
+          // the default interface then
+        }
+        ask();
+        // UDP gets lost, on Wi-Fi above all: ask again while there is time for an answer.
+        setTimeout(ask, Math.min(600, safeTimeout / 3));
+      });
+    }
   });
 }
 
-export async function getDeviceInfo(host: string, port = 8060): Promise<DeviceInfoResult> {
+/**
+ * What a device says about itself. Serial numbers, MAC addresses and ids are never returned. The name its owner gave it is
+ * personal as well: it is returned only with `localNames`, for a screen on this computer, and never over MCP.
+ */
+export async function getDeviceInfo(host: string, port = 8060, options: { localNames?: boolean; timeoutMs?: number } = {}): Promise<DeviceInfoResult> {
   try {
     const safeHost = validateLanHost(host);
     const safePort = validatePort(port, "ECP port");
@@ -650,7 +696,7 @@ export async function getDeviceInfo(host: string, port = 8060): Promise<DeviceIn
       port: safePort,
       method: "GET",
       requestPath: "/query/device-info",
-      timeoutMs: 6000,
+      timeoutMs: options.timeoutMs ?? 6000,
       maxBytes: 256 * 1024,
     });
     if (res.statusCode < 200 || res.statusCode >= 300) {
@@ -671,11 +717,14 @@ export async function getDeviceInfo(host: string, port = 8060): Promise<DeviceIn
     const xml = res.body.toString("utf8");
     const swVer = extractXmlTag(xml, "software-version");
     const swBuild = extractXmlTag(xml, "software-build");
+    const ownName = options.localNames
+      ? (extractXmlTag(xml, "user-device-name") || extractXmlTag(xml, "friendly-device-name")).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 80)
+      : "";
     return {
       ok: true,
       host: safeHost,
       port: safePort,
-      // Privacy: never surface user-chosen names (user-device-name / friendly-device-name), serials, UDN or MACs.
+      ...(ownName ? { deviceName: ownName } : {}),
       friendlyName: extractXmlTag(xml, "friendly-model-name") || extractXmlTag(xml, "model-name") || "Roku Device",
       modelName: extractXmlTag(xml, "model-name") || "Unknown Model",
       modelNumber: extractXmlTag(xml, "model-number") || "",
@@ -701,6 +750,17 @@ export async function getDeviceInfo(host: string, port = 8060): Promise<DeviceIn
   }
 }
 
+/** Newer Roku OS versions refuse remote control over the network until the owner allows it. */
+function ecpRefusal(status: number): string {
+  return status === 403 ? "HTTP 403: the Roku refuses network control. On the Roku, open Settings > System > Advanced system settings > Control by mobile apps and allow network access." : `HTTP ${status}`;
+}
+
+/** What the installer page says went wrong, for example "Install Failure: Compilation Failed." */
+function installFailure(html: string): string {
+  const m = /Install Failure:?[^<'"\r\n]*/i.exec(html) ?? /(?:Failed|Error):[^<'"\r\n]*/i.exec(html);
+  return m ? decodeXml(m[0]).trim().slice(0, 300) : "";
+}
+
 export async function sendDeviceKeypress(host: string, key: string, port = 8060): Promise<DeviceActionResult> {
   try {
     const safeHost = validateLanHost(host);
@@ -720,7 +780,7 @@ export async function sendDeviceKeypress(host: string, key: string, port = 8060)
       host: safeHost,
       statusCode: res.statusCode,
       message: ok ? `Sent key '${safeKey}' to ${safeHost}` : `Keypress '${safeKey}' failed (HTTP ${res.statusCode})`,
-      error: ok ? undefined : `HTTP ${res.statusCode}`,
+      error: ok ? undefined : ecpRefusal(res.statusCode),
     };
   } catch (err) {
     return {
@@ -767,7 +827,7 @@ export async function launchDeviceChannel(options: {
       host: safeHost,
       statusCode: res.statusCode,
       message: ok ? `Launched channel '${appId}' on ${safeHost}` : `Launch failed (HTTP ${res.statusCode})`,
-      error: ok ? undefined : `HTTP ${res.statusCode}`,
+      error: ok ? undefined : ecpRefusal(res.statusCode),
     };
   } catch (err) {
     return {
@@ -836,9 +896,11 @@ export async function installChannelOnDevice(options: {
       host: safeHost,
       statusCode: res.statusCode,
       message: ok
-        ? `Installed ${path.basename(resolvedZip)} (${zipData.length} bytes) onto ${safeHost}`
+        ? /Identical to previous version/i.test(text)
+          ? `${path.basename(resolvedZip)} is identical to the version already on ${safeHost}`
+          : `Installed ${path.basename(resolvedZip)} (${zipData.length} bytes) onto ${safeHost}`
         : `Install rejected by device (HTTP ${res.statusCode})`,
-      error: ok ? undefined : `HTTP ${res.statusCode}`,
+      error: ok ? undefined : installFailure(text) || `HTTP ${res.statusCode}`,
     };
   } catch (err) {
     const msg = redactSecrets(err instanceof Error ? err.message : String(err), [password]);
@@ -1102,13 +1164,13 @@ export async function readDeviceTelnetLogs(options: {
       }
     }, connectTimeoutMs);
 
-    const durationTimer = setTimeout(() => {
-      finish(true);
-    }, durationMs);
+    // The time to listen starts when there is somebody to listen to: a device that never answered is no quiet log.
+    let durationTimer: NodeJS.Timeout | undefined;
 
     socket.on("connect", () => {
       connected = true;
       clearTimeout(connectTimer);
+      durationTimer = setTimeout(() => finish(true), durationMs);
     });
 
     socket.on("data", (chunk: Buffer) => {

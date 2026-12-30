@@ -14,6 +14,7 @@ export * from "./raster";
 export * from "./contactSheet";
 export * from "./netBroker";
 export * from "./live";
+export * from "./serveSim";
 export * from "./partyRelay";
 export * from "./party";
 export * from "./sdkFiles";

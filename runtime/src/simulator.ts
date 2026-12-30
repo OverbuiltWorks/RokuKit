@@ -30,6 +30,9 @@ export const SIM_KEY_ACTIONS = new Set([
   "play",
   "options",
   "info",
+  "replay",
+  "rewind",
+  "fastforward",
   "home",
 ]);
 export const SIM_ALL_ACTIONS = new Set([...SIM_KEY_ACTIONS, "deeplink", "wait", "screenshot", "assert-text"]);

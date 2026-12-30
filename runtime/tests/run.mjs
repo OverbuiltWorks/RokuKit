@@ -126,7 +126,7 @@ async function startMockRokuServers(expectedUser, expectedPass) {
             "<device-info>",
             "  <friendly-device-name>PRIVATE_FRIENDLY_NAME_XYZ</friendly-device-name>",
             "  <friendly-model-name>Roku Streaming Stick 4K</friendly-model-name>",
-            "  <user-device-name>PRIVATE_USER_DEVICE_NAME_XYZ</user-device-name>",
+            "  <user-device-name>Kid&apos;s Room &amp; Den</user-device-name>",
             "  <udn>PRIVATE_UDN_29380000-0000-1000-8000-000000000000</udn>",
             "  <wifi-mac>de:ad:be:ef:00:01</wifi-mac>",
             "  <ethernet-mac>de:ad:be:ef:00:02</ethernet-mac>",
@@ -1243,11 +1243,62 @@ async function main() {
         assert.ok(!res.stdout.includes("SENSITIVE_DEV_ID_112233"), "device-id must never appear in output");
         const json = JSON.parse(res.stdout);
         assert.equal(json.ok, true);
-        for (const secret of ["PRIVATE_FRIENDLY_NAME_XYZ", "PRIVATE_USER_DEVICE_NAME_XYZ", "PRIVATE_UDN", "de:ad:be:ef"]) {
+        for (const secret of ["PRIVATE_FRIENDLY_NAME_XYZ", "Kid", "PRIVATE_UDN", "de:ad:be:ef"]) {
           assert.ok(!res.stdout.includes(secret), `${secret} must never appear in output`);
         }
         assert.equal(json.friendlyName, "Roku Streaming Stick 4K");
         assert.equal(json.developerEnabled, true);
+      });
+
+      await test("device: the owner's name comes only when a local screen asks for it, and never over MCP", async () => {
+        const port = String(mock.httpPort);
+        const own = JSON.parse((await runCli(["device", "info", "--local-names", "--host", "127.0.0.1", "--port", port, "--json"])).stdout);
+        assert.equal(own.deviceName, "Kid's Room & Den", "as the owner wrote it, not as XML does");
+        assert.equal(own.friendlyName, "Roku Streaming Stick 4K");
+        for (const secret of ["SENSITIVE_SERIAL", "SENSITIVE_DEV_ID", "PRIVATE_UDN", "de:ad:be:ef"]) assert.ok(!JSON.stringify(own).includes(secret), secret);
+
+        const found = [{ ip: "127.0.0.1", port: mock.httpPort, location: "", server: "Roku" }, { ip: "127.0.0.1", port: 1, location: "", server: "Roku" }];
+        const [card, silent] = await runtime.describeDevices(found, { localNames: true });
+        assert.deepEqual([card.deviceName, card.modelNumber, card.softwareVersion, card.developerEnabled], ["Kid's Room & Den", "3820X", "14.0.4.12221", true]);
+        assert.deepEqual(silent, found[1], "a device that does not answer stays in the list");
+        assert.ok(!("deviceName" in (await runtime.describeDevices(found.slice(0, 1)))[0]), "no name unless asked");
+
+        const mcp = await runMcpSession([
+          { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "t", version: "1" } } },
+          { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "device_info", arguments: { host: "127.0.0.1", port: mock.httpPort, localNames: true } } },
+        ]);
+        assert.match(mcp.stdout, /Roku Streaming Stick 4K/);
+        assert.ok(!/Kid|Room|PRIVATE_/.test(mcp.stdout), "not even when a client asks");
+      });
+
+      await test("device: a refused install says why, and an unreachable log is no empty log", async () => {
+        const answers = { "/plugin_install": "<font color=\"red\">Install Failure: Compilation Failed.</font>" };
+        const server = http.createServer((req, res) => {
+          req.resume();
+          req.on("end", () => {
+            res.writeHead(req.url.startsWith("/keypress") ? 403 : 200);
+            res.end(answers[req.url] ?? "");
+          });
+        });
+        await new Promise((r) => server.listen(0, "127.0.0.1", r));
+        try {
+          const port = server.address().port;
+          const zipPath = path.join(tmpRoot, "hello-built.zip");
+          const failed = await runtime.installChannelOnDevice({ host: "127.0.0.1", port, zipPath, password: "x-test" });
+          assert.deepEqual([failed.ok, failed.error], [false, "Install Failure: Compilation Failed."]);
+          answers["/plugin_install"] = "Application Received: Identical to previous version -- not replacing.";
+          const same = await runtime.installChannelOnDevice({ host: "127.0.0.1", port, zipPath, password: "x-test" });
+          assert.equal(same.ok, true);
+          assert.match(same.message, /identical/);
+          const key = await runtime.sendDeviceKeypress("127.0.0.1", "Home", port);
+          assert.equal(key.ok, false);
+          assert.match(key.error, /Control by mobile apps/);
+        } finally {
+          server.close();
+        }
+        // A LAN address that nobody has: no answer at all, for longer than the log was to run.
+        const quiet = await runtime.readDeviceTelnetLogs({ host: "10.255.255.1", port: 8085, durationMs: 200, connectTimeoutMs: 700 });
+        assert.equal(quiet.ok, false, "it was never connected");
       });
 
       await test("device: ECP keypress & deep-link launch succeed", async () => {

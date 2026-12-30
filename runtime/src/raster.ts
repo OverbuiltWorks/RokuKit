@@ -101,10 +101,9 @@ export class Surface {
   }
 
   clear(c: Rgba): void {
-    this.data = new Uint8Array(this.data.length);
+    if (this.shared || this.data.byteOffset % 4 !== 0) this.data = new Uint8Array(this.data.length);
     this.shared = false;
-    if (c.r === 0 && c.g === 0 && c.b === 0 && c.a === 0) return;
-    const v = new Uint32Array(this.data.buffer);
+    const v = new Uint32Array(this.data.buffer, this.data.byteOffset, this.data.length >> 2);
     v.fill(((c.a << 24) | (c.b << 16) | (c.g << 8) | c.r) >>> 0);
   }
 
@@ -207,6 +206,10 @@ export class Surface {
     const shrink = Math.min(4, Math.max(1, Math.round(Math.sqrt(Math.abs(1 / det)))));
     const smooth = opts.smooth !== false;
     const straight = m[1] === 0 && m[2] === 0;
+    if (straight && smooth && shrink === 1) {
+      this.stretch(s, src.width, from, m, [x0, y0, x1, y1], tint, blend, d);
+      return;
+    }
     const px = new Float64Array(4);
     for (let y = y0; y < y1; y++) {
       for (let x = x0; x < x1; x++) {
@@ -243,6 +246,96 @@ export class Surface {
     }
   }
 
+  /**
+   * The common case of blit: enlarged or slightly smaller, not turned. The same bilinear sums as `sample`, with everything that
+   * depends on the column worked out once, so a full-screen scene can be drawn many times a second.
+   */
+  private stretch(s: Uint8Array, width: number, from: Rect, m: Matrix, [x0, y0, x1, y1]: number[], tint: Rgba, blend: boolean, d: Uint8Array): void {
+    const det = m[0] * m[3];
+    const [ia, id] = [m[3] / det, m[0] / det];
+    const [mx, my] = [from.x + from.w - 1, from.y + from.h - 1];
+    const n = x1 - x0;
+    const [left, right, part] = [new Int32Array(n), new Int32Array(n), new Float64Array(n)];
+    let [a0, a1] = [n, 0];
+    for (let c = 0; c < n; c++) {
+      const u = ia * (x0 + c + 0.5 - m[4]);
+      if (u < 0 || u >= from.w) continue;
+      a0 = Math.min(a0, c);
+      a1 = c + 1;
+      const ix = Math.floor(u - 0.5);
+      left[c] = Math.min(mx, from.x + Math.max(0, ix)) * 4;
+      right[c] = Math.min(mx, from.x + Math.max(0, ix + 1)) * 4;
+      part[c] = u - 0.5 - ix;
+    }
+    // Most of a card is one colour: where all four neighbours are the same opaque pixel, the result is written in one go.
+    const whole = s.byteOffset % 4 === 0 && d.byteOffset % 4 === 0;
+    const s32 = whole ? new Uint32Array(s.buffer, s.byteOffset, s.length >> 2) : null;
+    const d32 = whole ? new Uint32Array(d.buffer, d.byteOffset, d.length >> 2) : null;
+    const tinted = (t: number) => ((255 << 24) | (Math.floor((((t >>> 16) & 255) * tint.b) / 255) << 16) | (Math.floor((((t >>> 8) & 255) * tint.g) / 255) << 8) | Math.floor(((t & 255) * tint.r) / 255)) >>> 0;
+    // The middle and the edges of a nine-patch are often a single colour as a whole, and empty in a focus ring.
+    if (s32 && d32 && from.w * from.h <= 4096 && [from.x, from.y, from.w, from.h].every(Number.isInteger)) {
+      const t = s32[from.y * width + from.x];
+      let same = t >>> 24 === 0 ? blend : t >>> 24 === 255 && tint.a === 255;
+      for (let y = from.y; same && y < from.y + from.h; y++) for (let x = from.x; same && x < from.x + from.w; x++) same = s32[y * width + x] === t;
+      if (same) {
+        if (t >>> 24 === 0) return;
+        for (let y = y0; y < y1; y++) {
+          const v = id * (y + 0.5 - m[5]);
+          if (v >= 0 && v < from.h) d32.fill(tinted(t), y * this.width + x0 + a0, y * this.width + x0 + a1);
+        }
+        return;
+      }
+    }
+    let [seen, flat] = [0, 0];
+    for (let y = y0; y < y1; y++) {
+      const v = id * (y + 0.5 - m[5]);
+      if (v < 0 || v >= from.h) continue;
+      const iy = Math.floor(v - 0.5);
+      const fy = v - 0.5 - iy;
+      const top = Math.min(my, from.y + Math.max(0, iy)) * width * 4;
+      const bottom = Math.min(my, from.y + Math.max(0, iy + 1)) * width * 4;
+      for (let c = a0; c < a1; c++) {
+        const fx = part[c];
+        const i0 = top + left[c];
+        const i1 = top + right[c];
+        const i2 = bottom + left[c];
+        const i3 = bottom + right[c];
+        if (s32 && d32 && tint.a === 255) {
+          const t = s32[i0 >> 2];
+          // The empty inside of a frame
+          if (blend && t >>> 24 === 0 && s[i1 + 3] === 0 && s[i2 + 3] === 0 && s[i3 + 3] === 0) continue;
+          if (t >>> 24 === 255 && t === s32[i1 >> 2] && t === s32[i2 >> 2] && t === s32[i3 >> 2]) {
+            if (t !== seen) {
+              seen = t;
+              flat = tinted(t);
+            }
+            d32[y * this.width + x0 + c] = flat;
+            continue;
+          }
+        }
+        const w0 = s[i0 + 3] * ((1 - fx) * (1 - fy));
+        const w1 = s[i1 + 3] * (fx * (1 - fy));
+        const w2 = s[i2 + 3] * ((1 - fx) * fy);
+        const w3 = s[i3 + 3] * (fx * fy);
+        const a = w0 + w1 + w2 + w3;
+        if (a <= 0 && blend) continue;
+        const k = a > 0 ? 1 / a : 0;
+        const r = ((s[i0] * w0 + s[i1] * w1 + s[i2] * w2 + s[i3] * w3) * k * tint.r) / 255;
+        const g = ((s[i0 + 1] * w0 + s[i1 + 1] * w1 + s[i2 + 1] * w2 + s[i3 + 1] * w3) * k * tint.g) / 255;
+        const b = ((s[i0 + 2] * w0 + s[i1 + 2] * w1 + s[i2 + 2] * w2 + s[i3 + 2] * w3) * k * tint.b) / 255;
+        const alpha = Math.round((a * tint.a) / 255);
+        const i = (y * this.width + x0 + c) * 4;
+        if (blend) Surface.put(d, i, r, g, b, alpha);
+        else {
+          d[i] = r;
+          d[i + 1] = g;
+          d[i + 2] = b;
+          d[i + 3] = alpha;
+        }
+      }
+    }
+  }
+
   private copyRows(src: Surface, dx: number, dy: number, from: Rect, tint: Rgba, blend: boolean, clip?: Rect): void {
     const fx = Math.round(from.x);
     const fy = Math.round(from.y);
@@ -255,6 +348,9 @@ export class Surface {
     const d = this.own();
     const s = src === this ? src.data.slice() : src.data;
     const white = tint.r === 255 && tint.g === 255 && tint.b === 255 && tint.a === 255;
+    const whole = white && blend && s.byteOffset % 4 === 0 && d.byteOffset % 4 === 0;
+    const s32 = whole ? new Uint32Array(s.buffer, s.byteOffset, s.length >> 2) : null;
+    const d32 = whole ? new Uint32Array(d.buffer, d.byteOffset, d.length >> 2) : null;
     for (let y = y0; y < y1; y++) {
       let si = ((y - dy + fy) * src.width + (x0 - dx + fx)) * 4;
       let di = (y * this.width + x0) * 4;
@@ -263,6 +359,15 @@ export class Surface {
         continue;
       }
       for (let x = x0; x < x1; x++, si += 4, di += 4) {
+        if (s32 && d32) {
+          // Opaque pixels, the most of nearly every picture, are copied whole; empty ones are skipped.
+          const p = s32[si >> 2];
+          if (p >>> 24 === 255) {
+            d32[di >> 2] = p;
+            continue;
+          }
+          if (p >>> 24 === 0) continue;
+        }
         const a = s[si + 3];
         if (blend) {
           if (a === 0) continue;

@@ -22,9 +22,20 @@ A channel runs in a worker thread, so it can be stopped at any time:
 - `liveWorker.ts` runs `Main` with the `brs` interpreter. `brsNative.ts` adds what the interpreter lacks and corrects where it differs from a device (unescaped JSON, chained calls that ran twice, reading a property of `invalid`).
 - `liveWorld.ts` holds time and threads. The interpreter is synchronous, so keys, timers, scene callbacks, network answers and tasks happen while the channel waits. Without a network, time is simulated and jumps from event to event.
 - `liveNodes.ts` is SceneGraph: typed fields that copy arrays, observers, focus, `Timer`, `Task`, `Animation`, `Video`, and the renderer. `liveDraw.ts` is `roScreen`, `roBitmap` and fonts. Both draw with `raster.ts` and `font.ts`.
+- `serveSim.ts` is `rokukit serve-sim`: one `LiveChannel` that stays running behind JSON lines on stdin and stdout. It moves simulated time along with real time, so timers and animations go on by themselves. A new version of the channel takes over only after it has compiled and started.
+- `frameDelta.ts` finds the rectangles that changed between two pictures. Only those are sent, and nothing is drawn while no script, timer or message has run (`World.activity`).
 - `liveNet.ts` is `roUrlTransfer`, sockets, hashes and the registry. It cannot open a connection: it asks `netBroker.ts` in the main thread, which refuses everything by default and allows loopback only when switched on.
 
 Channels without a `Main` that shows a screen, but with `createNavigationState` and `handleRemoteKey`, still get the simple preview of v0.1 (`renderer.ts`); results say which one was used (`engine`).
+
+## How the Studio stays live
+
+- `SimServeClient` (Core) owns the `serve-sim` process, matches answers to requests, and turns frame rectangles into BGRA for a `WriteableBitmap`. The key history is kept only to return to the same screen after a reload and for contact sheets.
+- `ChannelWatcher` waits until an editor has finished writing, and ignores build output.
+- `RokuDebugConsole` holds the TCP connection to port 8085: lines as they come, the debugger's prompt without a line end, and commands. `DeviceLogSanitizer` blanks serial numbers and ids first, by the rules of `redactSecrets`.
+- `RokuEcpClient` sends remote keys and launches over an open connection. It connects only to the address that `LanHostValidator` has checked.
+- `StudioSettingsStore` keeps the last channel and device in `%LOCALAPPDATA%\RokuKit\studio.json`, and developer passwords only as DPAPI data of the current user.
+- Installing, screenshots, packaging, builds, audits and tests still run as single commands through `RuntimeCliBridge`.
 
 ## Repository Layout
 

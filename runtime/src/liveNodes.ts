@@ -879,8 +879,8 @@ export class SceneGraph {
   }
 
   /** Draws the scene as it is now. */
-  render(width: number, height: number, videoFrame: (n: LiveNode) => Surface | null): { surface: Surface; texts: SeenText[] } {
-    const s = new Surface(width, height);
+  render(width: number, height: number, videoFrame: (n: LiveNode) => Surface | null, into?: Surface | null): { surface: Surface; texts: SeenText[] } {
+    const s = into && into.width === width && into.height === height ? into : new Surface(width, height);
     const texts: SeenText[] = [];
     s.clear({ r: 0, g: 0, b: 0, a: 255 });
     if (!this.scene || !this.shown) return { surface: s, texts };
@@ -957,7 +957,7 @@ export class SceneGraph {
     if (!img || !w || !h) return;
     const tint = rgba(node.js("blendcolor"), opacity);
     if (isNinePatch(uri)) {
-      drawNinePatch(s, img, m, w, h, tint, clip);
+      this.drawStretched(s, uri, img, m, w, h, tint, clip);
       return;
     }
     const mode = String(node.js("loaddisplaymode")).toLowerCase();
@@ -970,6 +970,34 @@ export class SceneGraph {
       const [fw, fh] = [w / k, h / k];
       s.blit(img, multiply(m, scale(k, k)), { tint, clip, from: { x: Math.round((img.width - fw) / 2), y: Math.round((img.height - fh) / 2), w: Math.round(fw), h: Math.round(fh) } });
     } else s.blit(img, multiply(m, scale(kx, ky)), { tint, clip });
+  }
+
+  /** Finished cards by picture, size and colour: a scene redraws the same few again and again. The oldest goes first. */
+  private readonly cards = new Map<string, Surface>();
+  private cardPixels = 0;
+  private drawStretched(s: Surface, uri: string, img: Surface, m: Matrix, w: number, h: number, tint: Rgba, clip?: Rect): void {
+    const [x, y] = [Math.floor(m[4]), Math.floor(m[5])];
+    const [cw, ch] = [Math.ceil(m[4] - x + w * m[0]) + 1, Math.ceil(m[5] - y + h * m[3]) + 1];
+    // tmp:/ files change under the same name; turned, mirrored and huge cards are rare.
+    if (!/^pkg:/i.test(uri) || m[1] !== 0 || m[2] !== 0 || !(m[0] > 0) || !(m[3] > 0) || cw * ch > MAX_CARD_PIXELS) {
+      drawNinePatch(s, img, m, w, h, tint, clip);
+      return;
+    }
+    const key = [uri.toLowerCase(), w, h, m[0], m[3], m[4] - x, m[5] - y, tint.r, tint.g, tint.b].join("|");
+    let card = this.cards.get(key);
+    if (card) this.cards.delete(key);
+    else {
+      card = new Surface(cw, ch);
+      drawNinePatch(card, img, [m[0], 0, 0, m[3], m[4] - x, m[5] - y], w, h, { ...tint, a: 255 });
+      this.cardPixels += cw * ch;
+      for (const [k, old] of this.cards) {
+        if (this.cardPixels <= 4 * MAX_CARD_PIXELS) break;
+        this.cards.delete(k);
+        this.cardPixels -= old.width * old.height;
+      }
+    }
+    this.cards.set(key, card);
+    s.blit(card, translate(x, y), { tint: { r: 255, g: 255, b: 255, a: tint.a }, clip });
   }
 
   private drawText(node: LiveNode, s: Surface, m: Matrix, opacity: number, clip: Rect | undefined, texts: SeenText[]): void {
@@ -1008,19 +1036,45 @@ export class SceneGraph {
     });
   }
 
-  /** The tree as plain data, for reports. */
-  tree(node: LiveNode | null = this.scene, depth = 0): unknown {
-    if (!node || depth > 40) return null;
+  /** The tree as plain data, for reports. `rect` is where a node is in the scene, in the channel's design coordinates. */
+  tree(node: LiveNode | null = this.scene, depth = 0, parent: Matrix = IDENTITY, count = { left: MAX_TREE_NODES }): unknown {
+    if (!node || depth > 40 || count.left-- <= 0) return null;
     const out: Record<string, unknown> = { type: node.nodeSubtype };
     for (const key of ["id", "text", "uri", "visible", "translation", "width", "height", "state"]) {
       const v = node.js(key);
       if (v !== null && v !== undefined && v !== "" && v !== 0 && v !== true) out[key] = v;
     }
-    if (node.children.length) out.children = node.children.map((c) => this.tree(c, depth + 1));
+    const opacity = node.js("opacity");
+    if (typeof opacity === "number" && opacity !== 1) out.opacity = opacity;
+    if (this.focused === node) out.focused = true;
+    let at = parent;
+    if (TYPES[node.builtIn]?.drawn) {
+      at = multiply(parent, this.local(node));
+      const { w, h } = this.sizeOf(node);
+      const box = w && h ? boxAt(at, w, h) : this.bounds(node, parent);
+      out.rect = [box.x, box.y, box.w, box.h].map((v) => Math.round(v * 10) / 10);
+    }
+    if (node.children.length) {
+      const layout = node.builtIn === "layoutgroup" ? this.offsets(node) : null;
+      const kids: unknown[] = [];
+      for (const c of node.children) {
+        const o = layout?.get(c);
+        const kid = this.tree(c, depth + 1, o ? multiply(at, translate(o[0], o[1])) : at, count);
+        if (!kid) {
+          out.more = node.children.length - kids.length;
+          break;
+        }
+        kids.push(kid);
+      }
+      out.children = kids;
+    }
     return out;
   }
 }
 
+/** An inspector has no use for more, and a catalogue of content nodes can be huge. */
+const MAX_TREE_NODES = 4000;
+const MAX_CARD_PIXELS = 1920 * 1080 * 2;
 const DOT = new Surface(4, 4);
 const isNinePatch = (uri: string) => /\.9\.png$/i.test(uri);
 

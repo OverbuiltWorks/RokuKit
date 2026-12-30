@@ -43,8 +43,19 @@ export interface LiveInfo {
   video: Array<{ url: string; state: string; position: number }>;
   registry: Record<string, Record<string, string>>;
   frames: number;
+  /** The size of the coordinates the channel draws in. */
+  design: { w: number; h: number };
   tree?: unknown;
   state?: Record<string, unknown> | null;
+}
+/** What changed since the last picture: rectangles [x, y, width, height], and their RGBA pixels one after the other, deflated. */
+export interface LiveDelta {
+  rects: Array<[number, number, number, number]>;
+  width: number;
+  height: number;
+  data: Buffer | null;
+  texts: SeenText[];
+  info: LiveInfo;
 }
 export interface LogLine {
   line: string;
@@ -275,6 +286,12 @@ export class LiveChannel {
     this.send({ t: "key", key, press: false });
     await this.advance(40);
   }
+  /** The key goes down, and the channel reacts. For a viewer that shows the answer before the key is up again. */
+  async press(name: string, down: boolean): Promise<void> {
+    this.send({ t: "key", key: LIVE_KEYS[name.toLowerCase()] ?? name, press: down });
+    if (this.virtual) await this.advance(1);
+    else await this.settle();
+  }
   /** A deep link that arrives while the channel runs. */
   async input(info: Record<string, string>): Promise<void> {
     this.send({ t: "input", info });
@@ -292,6 +309,13 @@ export class LiveChannel {
     if (!v) throw new Error(`The channel has ended (${this.ended?.error ?? this.ended?.reason})`);
     const { png, texts, ...info } = v;
     return { png: Buffer.from(png), texts, info };
+  }
+  /** The change since the last call. No rectangles: the picture is still the same. "again" draws even when nothing can have changed. */
+  async delta(how: "changes" | "full" | "again" = "changes"): Promise<LiveDelta | null> {
+    const v = await this.guard(this.ask({ t: "delta", width: this.width, height: this.height, how }));
+    if (!v) return null;
+    const { rects, width, height, data, texts, ...info } = v;
+    return { rects, width: width ?? 0, height: height ?? 0, data: data ? Buffer.from(data.buffer, data.byteOffset, data.byteLength) : null, texts: texts ?? [], info };
   }
   async info(more: { tree?: boolean; state?: string } = {}): Promise<LiveInfo | null> {
     return this.guard(this.ask({ t: "info", ...more }));

@@ -73,6 +73,48 @@ public static partial class LanHostValidator
             "Only RFC1918 LAN IPs (192.168.x.x, 10.x.x.x, 172.16-31.x.x), localhost, or *.local hosts are allowed.");
     }
 
+    /// <summary>
+    /// The address to connect to. A *.local name is looked up and refused when any of its addresses lies outside the local network, so a
+    /// name cannot lead somewhere else between the check and the connection.
+    /// </summary>
+    public static async Task<IPAddress> ResolveAsync(string? rawHost, CancellationToken ct = default)
+    {
+        var check = Validate(rawHost);
+        if (!check.IsAllowed)
+        {
+            throw new InvalidOperationException(check.ErrorMessage ?? "Host is not allowed.");
+        }
+        if (IPAddress.TryParse(check.NormalizedHost, out var ip))
+        {
+            return ip;
+        }
+        IPAddress[] found;
+        try
+        {
+            found = await Dns.GetHostAddressesAsync(check.NormalizedHost, ct).ConfigureAwait(false);
+        }
+        catch (SocketException ex)
+        {
+            throw new InvalidOperationException($"Could not find {check.NormalizedHost} in this network: {ex.Message}", ex);
+        }
+        return PickChecked(check.NormalizedHost, found);
+    }
+
+    internal static IPAddress PickChecked(string host, IReadOnlyList<IPAddress> found)
+    {
+        // mDNS often adds the device's link-local IPv6 address next to its real one; that one is ignored, not trusted.
+        var usable = found.Where(a => !a.IsIPv6LinkLocal).ToList();
+        if (usable.Count == 0)
+        {
+            throw new InvalidOperationException($"Could not find {host} in this network.");
+        }
+        if (usable.FirstOrDefault(a => !Validate(a.ToString()).IsAllowed) is { } bad)
+        {
+            throw new InvalidOperationException($"Refusing {host}: it leads to {bad}, which is not in the local network.");
+        }
+        return usable.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? usable[0];
+    }
+
     private static HostValidationResult ValidateIpv4(IPAddress ip)
     {
         var b = ip.GetAddressBytes();

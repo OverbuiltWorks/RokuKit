@@ -7,6 +7,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -1389,6 +1390,208 @@ await test("run: a size with a fraction, as an MCP client may send it, is rounde
   assert.ok(r.ok, r.error);
   const png = PNG.sync.read(fs.readFileSync(r.screenshots[0]));
   assert.deepEqual([png.width, png.height, r.width, r.height], [641, 360, 641, 360]);
+});
+
+
+// ---- serve-sim
+
+/** A running `rokukit serve-sim` with a picture put together from what it sends, as the Studio does. */
+function serveSim() {
+  const child = spawn(process.execPath, [CLI, "serve-sim"], { stdio: ["pipe", "pipe", "pipe"] });
+  const s = { child, events: [], frames: 0, pixels: null, width: 0, height: 0, err: "" };
+  const waiting = new Map();
+  let id = 0;
+  let rest = "";
+  child.stderr.on("data", (d) => (s.err += d));
+  child.stdout.on("data", (d) => {
+    const lines = (rest + d).split("\n");
+    rest = lines.pop();
+    for (const line of lines) {
+      const m = JSON.parse(line); // anything else on stdout fails here
+      if (!m.event) {
+        waiting.get(m.id)?.(m);
+        waiting.delete(m.id);
+        continue;
+      }
+      if (m.event !== "frame") {
+        s.events.push(m);
+        continue;
+      }
+      s.frames++;
+      if (s.width !== m.width || s.height !== m.height) [s.width, s.height, s.pixels] = [m.width, m.height, Buffer.alloc(m.width * m.height * 4)];
+      const data = zlib.inflateSync(Buffer.from(m.data, "base64"));
+      let at = 0;
+      for (const [x, y, w, h] of m.rects) for (let row = y; row < y + h; row++, at += w * 4) data.copy(s.pixels, (row * m.width + x) * 4, at, at + w * 4);
+      assert.equal(at, data.length, "the rectangles account for every pixel sent");
+    }
+  });
+  s.exit = new Promise((r) => child.on("close", r));
+  s.ask = (cmd, more = {}) => new Promise((r) => {
+    waiting.set(++id, r);
+    child.stdin.write(`${JSON.stringify({ id, cmd, ...more })}\n`);
+  });
+  s.until = async (ok, what) => {
+    for (const end = Date.now() + 15_000; !ok(); await new Promise((r) => setTimeout(r, 20))) assert.ok(Date.now() < end, `in time: ${what}`);
+  };
+  s.close = async () => {
+    child.stdin.end();
+    return s.exit;
+  };
+  return s;
+}
+const flat = (node) => [node, ...(node.children ?? []).flatMap(flat)];
+const textOf = (tree, id) => flat(tree).find((n) => n.id === id)?.text;
+
+/** A small channel in a folder of its own, so a test can change its files. */
+function makeChannel(name, init) {
+  const dir = path.join(tmp, name);
+  fs.mkdirSync(path.join(dir, "source"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "components"));
+  fs.writeFileSync(path.join(dir, "manifest"), "title=Small\nmajor_version=1\nminor_version=0\nbuild_version=1\nui_resolutions=fhd\n");
+  fs.writeFileSync(path.join(dir, "source", "main.brs"), 'sub Main()\n s = CreateObject("roSGScreen")\n p = CreateObject("roMessagePort")\n s.SetMessagePort(p)\n s.CreateScene("Small")\n s.Show()\n while true\n  m = wait(0, p)\n  if type(m) = "roSGScreenEvent" and m.IsScreenClosed() then return\n end while\nend sub\n');
+  fs.writeFileSync(path.join(dir, "components", "Small.xml"), '<?xml version="1.0" encoding="utf-8" ?>\n<component name="Small" extends="Scene">\n<script type="text/brightscript" uri="pkg:/components/Small.brs" />\n<children><Label id="out" translation="[200,200]" width="800" /><Timer id="t" duration="0.1" repeat="true" /></children>\n</component>\n');
+  fs.writeFileSync(path.join(dir, "components", "Small.brs"), init);
+  return dir;
+}
+
+await test("serve-sim: keys change the running channel, and the pieces it sends add up to the whole picture", async () => {
+  const s = serveSim();
+  try {
+    const started = await s.ask("start", { projectDir: HELLO });
+    assert.equal(started.ok, true, started.error);
+    assert.deepEqual([started.engine, started.design, s.width, s.height], ["scenegraph", { w: 1920, h: 1080 }, 1920, 1080]);
+    const times = [];
+    for (const key of ["down", "down", "select", "back", "up", "options", "back", "down", "down"]) {
+      const t = performance.now();
+      const r = await s.ask("key", { key });
+      times.push(performance.now() - t);
+      assert.equal(r.ok, true, r.error);
+    }
+    const median = times.sort((a, b) => a - b)[4];
+    assert.ok(median < 200, `a key is answered at once, not after a new start: ${median.toFixed(0)} ms`);
+    const tree = (await s.ask("tree")).tree;
+    assert.equal(textOf(tree, "statusLabel"), "Focused: LAN Sideload Workflow", "every key had its effect, once");
+    const pieces = Buffer.from(s.pixels);
+    s.pixels.fill(0);
+    await s.ask("frame");
+    assert.ok(pieces.equals(s.pixels), "pieces and whole are the same picture");
+    // And it is the picture `rokukit run` makes of the same keys.
+    const whole = await live(HELLO, {}, async (tv) => {
+      for (const k of ["down", "down", "select", "back", "up", "options", "back", "down", "down"]) await tv.key(k);
+      return decodePng((await tv.frame()).png);
+    });
+    assert.ok(pieces.equals(Buffer.from(whole.data)), "the same picture as in a script run");
+    const frames = s.frames;
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(s.frames, frames, "a still scene sends nothing");
+  } finally {
+    assert.equal(await s.close(), 0, s.err);
+  }
+});
+
+await test("serve-sim: timers go on by themselves, and keys sent all at once arrive in order", async () => {
+  const dir = makeChannel("ticking", 'sub init()\n m.n = 0\n m.keys = ""\n m.top.findNode("t").observeField("fire", "tick")\n m.top.findNode("t").control = "start"\n m.top.setFocus(true)\nend sub\nsub tick()\n m.n = m.n + 1\n show()\nend sub\nsub show()\n m.top.findNode("out").text = m.keys + " " + m.n.toStr()\nend sub\nfunction onKeyEvent(k as string, p as boolean) as boolean\n if p then m.keys = m.keys + Left(k, 1)\n show()\n return true\nend function\n');
+  const s = serveSim();
+  try {
+    assert.equal((await s.ask("start", { projectDir: dir })).ok, true);
+    const before = s.frames;
+    await s.until(() => s.frames >= before + 4, "frames without any request");
+    const replies = await Promise.all(["up", "down", "left", "right", "rewind", "fastforward", "replay", "play"].map((key) => s.ask("key", { key })));
+    assert.ok(replies.every((r) => r.ok));
+    const [keys, count] = textOf((await s.ask("tree")).tree, "out").split(" ");
+    assert.equal(keys, "udlrrfrp");
+    assert.ok(Number(count) >= 4, "the timer has fired meanwhile");
+  } finally {
+    await s.close();
+  }
+});
+
+await test("serve-sim: a reload returns to the same screen, and code that does not compile leaves the old one running", async () => {
+  const code = (word) => `sub init()\n m.n = 0\n r = CreateObject("roRegistrySection", "s")\n if r.Exists("v") then m.top.findNode("out").text = "saved " + r.Read("v")\n m.top.setFocus(true)\nend sub\nfunction onKeyEvent(k as string, p as boolean) as boolean\n if p and k = "down"\n  m.n = m.n + 1\n  m.top.findNode("out").text = "${word} " + m.n.toStr()\n  r = CreateObject("roRegistrySection", "s")\n  r.Write("v", m.n.toStr())\n  r.Flush()\n  return true\n end if\n return false\nend function\n`;
+  const dir = makeChannel("reload", code("old"));
+  const file = path.join(dir, "components", "Small.brs");
+  const s = serveSim();
+  const out = async () => textOf((await s.ask("tree")).tree, "out");
+  try {
+    await s.ask("start", { projectDir: dir });
+    await s.ask("key", { key: "down" });
+    await s.ask("key", { key: "down" });
+    assert.equal(await out(), "old 2");
+    const replay = [{ action: "down" }, { action: "down" }];
+    fs.writeFileSync(file, "sub init(\n");
+    const bad = await s.ask("start", { projectDir: dir, replay, keepRegistry: true });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.running, true);
+    assert.match(bad.error, /does not compile.*Small\.brs/);
+    await s.ask("key", { key: "down" });
+    assert.equal(await out(), "old 3", "the channel from before still answers");
+    fs.writeFileSync(file, code("new"));
+    assert.equal((await s.ask("start", { projectDir: dir, replay, keepRegistry: true })).ok, true);
+    assert.equal(await out(), "new 2");
+    assert.equal((await s.ask("key", { key: "home" })).ok, true);
+    assert.equal(await out(), "saved 2", "Home opens it again with its registry");
+    await s.ask("start", { projectDir: dir });
+    assert.equal(await out(), undefined, "a fresh start has none");
+  } finally {
+    await s.close();
+  }
+});
+
+await test("serve-sim: deep links at launch and while running, the end of the channel, and wrong requests", async () => {
+  const s = serveSim();
+  const status = async () => textOf((await s.ask("tree")).tree, "statusLabel");
+  try {
+    assert.match((await s.ask("key", { key: "up" })).error, /Send start first/);
+    await s.ask("start", { projectDir: HELLO, launch: { contentId: "demo-002", mediaType: "movie" } });
+    assert.equal(await status(), "Deep Link: SceneGraph Grid Tour");
+    await s.ask("deeplink", { contentId: "demo-004", mediaType: "live" });
+    assert.equal(await status(), "Deep Link: LAN Sideload Workflow");
+    for (const [cmd, more, why] of [
+      ["key", { key: "power" }, /Unknown key/],
+      ["deeplink", { contentId: "" }, /needs a contentId/],
+      ["deeplink", { contentId: "a\nb" }, /control characters/],
+      ["start", { projectDir: path.join(tmp, "nowhere") }, /does not exist/],
+      ["start", { projectDir: HELLO, replay: [{ action: "screenshot" }] }, /replay takes/],
+      ["dance", {}, /Unknown command/],
+    ]) {
+      const r = await s.ask(cmd, more);
+      assert.equal(r.ok, false, cmd);
+      assert.match(r.error, why);
+    }
+    s.child.stdin.write("this is not JSON\n");
+    assert.equal(await status(), "Deep Link: LAN Sideload Workflow", "none of that has hurt the channel");
+    for (let i = 0; i < 3; i++) await s.ask("key", { key: "back" });
+    const ends = () => s.events.filter((e) => e.event === "ended");
+    await s.until(() => ends().length > 0, "the end is told, also when it comes after the answer to the key");
+    assert.deepEqual(ends(), [{ event: "ended", reason: "Main returned", error: null }]);
+    assert.match((await s.ask("key", { key: "up" })).error, /has ended/);
+  } finally {
+    assert.equal(await s.close(), 0, s.err);
+  }
+});
+
+await test("inspector: the tree says where nodes are on the screen, inside moved, scaled and laid out parents too", async () => {
+  const dir = makeChannel("places", 'sub init()\n g = m.top.createChild("Group")\n g.id = "g"\n g.translation = [100, 50]\n g.scale = [2, 2]\n r = g.createChild("Rectangle")\n r.id = "r"\n r.translation = [10, 20]\n r.width = 30\n r.height = 40\n l = m.top.createChild("LayoutGroup")\n l.translation = [500, 600]\n l.itemSpacings = [5]\n for i = 1 to 2\n  b = l.createChild("Rectangle")\n  b.id = "b" + i.toStr()\n  b.width = 60\n  b.height = 70\n end for\n b.opacity = 0.5\n b.setFocus(true)\nend sub\n');
+  await live(dir, {}, async (tv) => {
+    const nodes = flat((await tv.info({ tree: true })).tree);
+    const at = (id) => nodes.find((n) => n.id === id);
+    assert.deepEqual(at("r").rect, [120, 90, 60, 80]);
+    assert.deepEqual(at("g").rect, [120, 90, 60, 80], "a group is as large as what is in it");
+    assert.deepEqual([at("b1").rect, at("b2").rect], [[500, 600, 60, 70], [500, 675, 60, 70]]);
+    assert.equal(at("b2").opacity, 0.5);
+    assert.deepEqual(nodes.filter((n) => n.focused).map((n) => n.id), ["b2"]);
+  });
+});
+
+await test("frame pieces: exactly the changed places, up to the edges", async () => {
+  const { changedRects, packRects } = require("../dist/frameDelta.js");
+  const a = new rk.Surface(200, 100);
+  const b = new rk.Surface(200, 100);
+  assert.deepEqual(changedRects(a, b), []);
+  b.fillRect(199, 99, 1, 1, C(1, 2, 3));
+  b.fillRect(0, 0, 1, 50, C(9, 9, 9));
+  assert.deepEqual(changedRects(a, b), [[0, 0, 64, 80], [192, 80, 8, 20]]);
+  assert.deepEqual([...packRects(b, [[199, 99, 1, 1], [0, 0, 1, 1]])], [1, 2, 3, 255, 9, 9, 9, 255]);
 });
 
 await Promise.all(Array.from({ length: 4 }, async () => { for (let next; (next = queue.shift()); ) await runOne(...next); }));

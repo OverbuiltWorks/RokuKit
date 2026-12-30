@@ -14,7 +14,7 @@ import { fn, invalid, isInvalid, Native, Stdlib } from "./brsNative";
 export type LiveThread = "main" | "render" | "task";
 
 export interface HostToWorker {
-  t: "grant" | "key" | "input" | "shot" | "info" | "net" | "exit";
+  t: "grant" | "key" | "input" | "shot" | "delta" | "info" | "net" | "exit";
   [k: string]: any;
 }
 
@@ -70,6 +70,8 @@ export class World {
   readonly warned = new Set<string>();
   readonly sounds: Array<{ at: number; uri: string }> = [];
   exiting = false;
+  /** Goes up whenever the channel may have changed something. As long as it stands still, so does the picture. */
+  activity = 0;
   onHost: (m: HostToWorker) => void = () => {};
 
   constructor(readonly host: MessagePort, shared: SharedArrayBuffer, readonly virtual: boolean, readonly epoch: number) {
@@ -124,7 +126,10 @@ export class World {
       const m = got.message as HostToWorker;
       if (m.t === "grant") this.granted = Math.max(this.granted, m.until);
       else if (m.t === "exit") this.exiting = true;
-      else this.onHost(m);
+      else {
+        if (m.t !== "shot" && m.t !== "delta" && m.t !== "info") this.activity++;
+        this.onHost(m);
+      }
     }
   }
 
@@ -140,6 +145,7 @@ export class World {
       this.check();
       const next = this.pending.shift();
       if (next) {
+        this.activity++;
         next();
         continue;
       }
@@ -147,6 +153,7 @@ export class World {
       for (const a of this.alarms) if (a.at <= this.now() && (!due || a.at < due.at)) due = a;
       if (!due) return;
       this.alarms.delete(due);
+      this.activity++;
       due.run();
     }
   }
@@ -161,9 +168,16 @@ export class World {
     const deadline = this.now() + ms;
     for (;;) {
       this.work();
-      if (ready()) return true;
+      // Whoever waited goes on now, and may change anything.
+      if (ready()) {
+        this.activity++;
+        return true;
+      }
       const now = this.now();
-      if (now >= deadline) return false;
+      if (now >= deadline) {
+        this.activity++;
+        return false;
+      }
       let wake = deadline;
       for (const a of this.alarms) wake = Math.min(wake, a.at);
       if (this.pending.length) continue;

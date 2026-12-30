@@ -168,6 +168,12 @@ public sealed class DiscoveredDeviceDto
     [JsonPropertyName("port")] public int Port { get; set; }
     [JsonPropertyName("location")] public string Location { get; set; } = string.Empty;
     [JsonPropertyName("server")] public string Server { get; set; } = string.Empty;
+    [JsonPropertyName("deviceName")] public string? DeviceName { get; set; }
+    [JsonPropertyName("modelName")] public string? ModelName { get; set; }
+    [JsonPropertyName("modelNumber")] public string? ModelNumber { get; set; }
+    [JsonPropertyName("softwareVersion")] public string? SoftwareVersion { get; set; }
+    [JsonPropertyName("developerEnabled")] public bool? DeveloperEnabled { get; set; }
+    [JsonPropertyName("isTv")] public bool? IsTv { get; set; }
 }
 
 public sealed class DiscoverResultDto
@@ -181,6 +187,8 @@ public sealed class DeviceInfoDto
     [JsonPropertyName("ok")] public bool Ok { get; set; }
     [JsonPropertyName("host")] public string Host { get; set; } = string.Empty;
     [JsonPropertyName("port")] public int Port { get; set; }
+    /// <summary>The owner's name for the device. For this screen only; it does not belong in logs or exports.</summary>
+    [JsonPropertyName("deviceName")] public string? DeviceName { get; set; }
     [JsonPropertyName("friendlyName")] public string FriendlyName { get; set; } = string.Empty;
     [JsonPropertyName("modelName")] public string ModelName { get; set; } = string.Empty;
     [JsonPropertyName("modelNumber")] public string ModelNumber { get; set; } = string.Empty;

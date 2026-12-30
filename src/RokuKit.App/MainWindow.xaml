@@ -65,7 +65,7 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <TextBlock Grid.Column="0" Text="Channel" FontSize="12" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
-                    <TextBox x:Name="ProjectPathBox" Grid.Column="1" Height="34" VerticalAlignment="Center" />
+                    <TextBox x:Name="ProjectPathBox" Grid.Column="1" Height="34" VerticalAlignment="Center" KeyDown="ProjectPathBox_KeyDown" LostKeyboardFocus="ProjectPathBox_LostKeyboardFocus" ToolTip="The folder with the channel's manifest. Press Enter to open it." />
                     <Button x:Name="BrowseProjectBtn" Grid.Column="2" Content="Browse..." Style="{StaticResource SecondaryButtonStyle}" Height="34" Margin="8,0,0,0" Click="BrowseProjectBtn_Click" />
                 </Grid>
 
@@ -174,7 +174,8 @@
                 <Grid x:Name="SimPanel" Visibility="Visible">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="282" />
+                        <ColumnDefinition x:Name="InspectorColumn" Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
                     <!-- Left: Virtual TV Viewport + Action Trace -->
@@ -196,44 +197,73 @@
                                     <TextBlock Text="Live SceneGraph Viewport" FontSize="17" FontWeight="SemiBold" />
                                     <TextBlock x:Name="SimTelemetryText" Text="1920x1080  |  Ready" FontSize="12" Foreground="{StaticResource TextMutedBrush}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
                                 </StackPanel>
-                                <WrapPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right">
-                                    <Button x:Name="ResetSimBtn" Content="Reset Sim" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,4" Click="ResetSimBtn_Click" />
-                                    <Button x:Name="DeepLinkSimBtn" Content="Test Deep Link" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,4" Click="DeepLinkSimBtn_Click" ToolTip="Launch the channel with sample deep-link parameters (contentId=demo-003, mediaType=episode)." />
-                                    <Button x:Name="ContactSheetBtn" Content="Contact Sheet" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,4" Click="ContactSheetBtn_Click" ToolTip="Render a visual grid of every screen captured along your remote key sequence." />
-                                    <Button x:Name="PartyTestBtn" Content="Party Test" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,4" Click="PartyTestBtn_Click" ToolTip="Run the channel's tests/party.json scenario with virtual companion phones." />
-                                </WrapPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top" HorizontalAlignment="Right">
+                                    <CheckBox x:Name="AutoReloadBox" Content="Auto-reload on save" VerticalAlignment="Center" Margin="0,0,12,0" Checked="AutoReloadBox_Changed" Unchecked="AutoReloadBox_Changed" ToolTip="Rebuild and return to the same screen whenever a file of the channel is saved." />
+                                    <ToggleButton x:Name="InspectorToggle" Content="Inspector" Style="{StaticResource ToggleChipStyle}" Checked="InspectorToggle_Changed" Unchecked="InspectorToggle_Changed" ToolTip="Show the live SceneGraph tree: node ids, bounds, text and focus." />
+                                </StackPanel>
                             </Grid>
+                            <WrapPanel Orientation="Horizontal">
+                                <Button x:Name="ResetSimBtn" Content="Restart" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,0" Click="ResetSimBtn_Click" ToolTip="Start the channel again with an empty registry." />
+                                <Button x:Name="DeepLinkSimBtn" Content="Test Deep Link..." Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,0" Click="DeepLinkSimBtn_Click" ToolTip="Open the channel with a contentId and mediaType of your choice, or send them while it runs." />
+                                <Button x:Name="ContactSheetBtn" Content="Contact Sheet" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,0" Click="ContactSheetBtn_Click" ToolTip="One page with every screen along the keys you pressed." />
+                                <Button x:Name="PartyTestBtn" Content="Party Test" Style="{StaticResource SecondaryButtonStyle}" Click="PartyTestBtn_Click" ToolTip="Run the channel's tests/party.json scenario with virtual companion phones." />
+                            </WrapPanel>
                         </StackPanel>
 
                         <!-- 16:9 TV Bezel Frame -->
-                        <Border Grid.Row="1"
+                        <Border x:Name="SimViewport"
+                                Grid.Row="1"
                                 Background="#090908"
-                                BorderBrush="{StaticResource BorderBrush}"
                                 BorderThickness="2"
                                 CornerRadius="12"
-                                Padding="10">
+                                Padding="10"
+                                Focusable="True"
+                                FocusVisualStyle="{x:Null}"
+                                Cursor="Hand"
+                                AutomationProperties.Name="Simulated TV screen"
+                                MouseLeftButtonDown="SimViewport_MouseLeftButtonDown"
+                                PreviewKeyDown="SimViewport_PreviewKeyDown"
+                                TextInput="SimViewport_TextInput">
+                            <Border.Style>
+                                <Style TargetType="Border">
+                                    <Setter Property="BorderBrush" Value="{StaticResource BorderBrush}" />
+                                    <Style.Triggers>
+                                        <Trigger Property="IsKeyboardFocused" Value="True">
+                                            <Setter Property="BorderBrush" Value="{StaticResource AccentBrush}" />
+                                        </Trigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Border.Style>
                             <Grid>
-                                <Image x:Name="SimViewportImage"
-                                       Stretch="Uniform"
-                                       RenderOptions.BitmapScalingMode="HighQuality" />
-                                <TextBlock x:Name="SimPlaceholderText"
-                                           Text="Click 'Launch Sim' to render the channel viewport."
-                                           Foreground="{StaticResource TextMutedBrush}"
-                                           HorizontalAlignment="Center"
-                                           VerticalAlignment="Center"
-                                           FontSize="13" />
+                                <Viewbox Stretch="Uniform">
+                                    <Grid x:Name="SimStage" Width="1920" Height="1080">
+                                        <Image x:Name="SimViewportImage" Stretch="Fill" RenderOptions.BitmapScalingMode="HighQuality" />
+                                        <Canvas ClipToBounds="True" IsHitTestVisible="False">
+                                            <Rectangle x:Name="NodeHighlight" Stroke="{StaticResource AccentBrush}" Fill="#22E86F3A" StrokeThickness="4" Visibility="Collapsed" />
+                                        </Canvas>
+                                    </Grid>
+                                </Viewbox>
+                                <Border x:Name="SimMessage" Background="#E6151513" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="16,10" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="520">
+                                    <TextBlock x:Name="SimPlaceholderText"
+                                               Text="Click 'Launch Sim' to start the channel."
+                                               Foreground="{StaticResource TextSecondaryBrush}"
+                                               TextWrapping="Wrap"
+                                               TextAlignment="Center"
+                                               FontSize="13" />
+                                </Border>
                             </Grid>
                         </Border>
 
                         <!-- Action Trace Log -->
                         <Border Grid.Row="2" Style="{StaticResource CardStyle}" Padding="12" Margin="0,12,0,0">
                             <DockPanel>
-                                <TextBlock DockPanel.Dock="Top" Text="SIMULATION TRACE" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,6" />
+                                <TextBlock DockPanel.Dock="Top" Text="SIMULATOR LOG" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,6" />
                                 <TextBox x:Name="SimLogBox"
                                          IsReadOnly="True"
                                          TextWrapping="Wrap"
                                          VerticalScrollBarVisibility="Auto"
                                          VerticalContentAlignment="Top"
+                                         IsUndoEnabled="False"
                                          FontFamily="Consolas"
                                          FontSize="11.5"
                                          Background="{StaticResource InputBrush}"
@@ -242,12 +272,44 @@
                         </Border>
                     </Grid>
 
-                    <!-- Right: Tactile Roku Remote -->
-                    <Border Grid.Column="1" Style="{StaticResource CardStyle}" Padding="18">
+                    <!-- Drawer: SceneGraph tree and focus. Beside the remote in a wide window, in its place in a narrow one. -->
+                    <Border x:Name="InspectorPanel" Grid.Column="1" Style="{StaticResource CardStyle}" Padding="14" Width="330" Visibility="Collapsed">
                         <DockPanel>
-                            <StackPanel DockPanel.Dock="Top" Margin="0,0,0,14">
+                            <Grid DockPanel.Dock="Top" Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel>
+                                    <TextBlock Text="SceneGraph Inspector" FontSize="15" FontWeight="SemiBold" />
+                                    <TextBlock x:Name="InspectorFocusText" Text="Focus: -" FontSize="11.5" FontFamily="Consolas" Foreground="{StaticResource AccentBrush}" TextTrimming="CharacterEllipsis" Margin="0,3,8,0" />
+                                </StackPanel>
+                                <Button Grid.Column="1" Content="Go to focus" Style="{StaticResource SecondaryButtonStyle}" Padding="9,5" FontSize="11.5" VerticalAlignment="Center" Click="GoToFocusBtn_Click" ToolTip="Select the node that has the remote focus." />
+                            </Grid>
+                            <Border DockPanel.Dock="Bottom" Background="{StaticResource InputBrush}" CornerRadius="6" Padding="10,8" Margin="0,10,0,0">
+                                <TextBox x:Name="InspectorDetails" IsReadOnly="True" BorderThickness="0" Background="Transparent" Padding="0" FontFamily="Consolas" FontSize="11.5" TextWrapping="Wrap" MinHeight="96" MaxHeight="150" VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top" Foreground="{StaticResource TextSecondaryBrush}" Text="Select a node to see its bounds, text and state. It is outlined on the screen." />
+                            </Border>
+                            <TreeView x:Name="SceneTree" SelectedItemChanged="SceneTree_SelectedItemChanged">
+                                <TreeView.ItemTemplate>
+                                    <HierarchicalDataTemplate ItemsSource="{Binding Children}">
+                                        <StackPanel Orientation="Horizontal">
+                                            <Ellipse Width="7" Height="7" Fill="{StaticResource AccentBrush}" Margin="0,0,5,0" VerticalAlignment="Center" Visibility="{Binding FocusMark}" ToolTip="Has the remote focus" />
+                                            <TextBlock Text="{Binding Type}" VerticalAlignment="Center" FontFamily="Consolas" FontSize="12" Opacity="{Binding Strength}" />
+                                            <TextBlock Text="{Binding IdLabel}" VerticalAlignment="Center" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource AccentBrush}" Opacity="{Binding Strength}" />
+                                            <TextBlock Text="{Binding TextLabel}" VerticalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Opacity="{Binding Strength}" />
+                                        </StackPanel>
+                                    </HierarchicalDataTemplate>
+                                </TreeView.ItemTemplate>
+                            </TreeView>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- Right: Tactile Roku Remote -->
+                    <Border x:Name="RemotePanel" Grid.Column="2" Style="{StaticResource CardStyle}" Padding="18,14" Width="282">
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Top" Margin="0,0,0,10">
                                 <TextBlock Text="Roku Remote" FontSize="15" FontWeight="SemiBold" />
-                                <TextBlock Text="Sends remote keys to the running channel and updates the live scene." FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                <TextBlock Text="Or click the screen and use the keyboard: arrows, Enter = OK, Esc = Back, Home, Space = Play, * = Options, I = Info." FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
                             </StackPanel>
 
                             <StackPanel DockPanel.Dock="Bottom" Margin="0,14,0,0">
@@ -268,11 +330,11 @@
                                     BorderBrush="#2C2B27"
                                     BorderThickness="1"
                                     CornerRadius="22"
-                                    Padding="16,18"
+                                    Padding="16,14"
                                     VerticalAlignment="Top">
                                 <StackPanel>
                                     <!-- Top Back + Home Row -->
-                                    <Grid Margin="0,0,0,16">
+                                    <Grid Margin="0,0,0,10">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="10" />
@@ -293,7 +355,7 @@
                                     </Grid>
 
                                     <!-- D-Pad Cross Cluster -->
-                                    <Grid Width="184" Height="184" HorizontalAlignment="Center" Margin="0,0,0,18">
+                                    <Grid Width="168" Height="168" HorizontalAlignment="Center" Margin="0,0,0,10">
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="*" />
                                             <RowDefinition Height="*" />
@@ -332,6 +394,18 @@
                                         <Button Grid.Column="0" Tag="Play" Height="40" Content="Play" Style="{StaticResource RemoteKeyStyle}" Click="RemoteKey_Click" ToolTip="Play / Pause" />
                                         <Button Grid.Column="2" Tag="Options" Height="40" Content="Opt *" Style="{StaticResource RemoteKeyStyle}" Click="RemoteKey_Click" ToolTip="Options (*)" />
                                         <Button Grid.Column="4" Tag="Info" Height="40" Content="Info" Style="{StaticResource RemoteKeyStyle}" Click="RemoteKey_Click" ToolTip="Info" />
+                                    </Grid>
+                                    <Grid Margin="0,8,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="8" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="8" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Button Grid.Column="0" Tag="Rev" Height="36" Content="Rev" Style="{StaticResource RemoteKeyStyle}" Click="RemoteKey_Click" ToolTip="Rewind" />
+                                        <Button Grid.Column="2" Tag="InstantReplay" Height="36" Content="Replay" Style="{StaticResource RemoteKeyStyle}" Click="RemoteKey_Click" ToolTip="Instant replay" />
+                                        <Button Grid.Column="4" Tag="Fwd" Height="36" Content="Fwd" Style="{StaticResource RemoteKeyStyle}" Click="RemoteKey_Click" ToolTip="Fast forward" />
                                     </Grid>
                                 </StackPanel>
                             </Border>
@@ -532,130 +606,223 @@
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
 
-                    <Grid Grid.Row="0" Margin="0,0,0,14">
+                    <Grid Grid.Row="0" Margin="0,0,0,10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <StackPanel>
-                            <TextBlock Text="Physical Roku Stick (LAN Bridge)" FontSize="17" FontWeight="SemiBold" />
-                            <TextBlock Text="SSDP discovery, ECP remote control (:8060), HTTP Digest sideload &amp; hardware .pkg signing (:80), and Telnet debug logs (:8085)." FontSize="12" Foreground="{StaticResource TextMutedBrush}" Margin="0,2,0,0" />
+                            <TextBlock Text="Physical Roku" FontSize="17" FontWeight="SemiBold" />
+                            <TextBlock x:Name="DeviceScanText" Text="Rokus in your network appear here." FontSize="12" Foreground="{StaticResource TextMutedBrush}" TextTrimming="CharacterEllipsis" Margin="0,2,12,0" />
                         </StackPanel>
-                        <Button x:Name="DiscoverLanBtn" Grid.Column="1" Content="Discover LAN Devices" Style="{StaticResource SecondaryButtonStyle}" Height="34" VerticalAlignment="Center" Click="DiscoverLanBtn_Click" />
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="DiscoverLanBtn" Content="Scan again" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,0" Click="DiscoverLanBtn_Click" />
+                            <ToggleButton x:Name="ManualIpToggle" Content="Manual IP" Style="{StaticResource ToggleChipStyle}" ToolTip="Type an address and ports yourself." />
+                        </StackPanel>
                     </Grid>
 
-                    <!-- Connection & Memory-Only Credentials Card -->
-                    <Border Grid.Row="1" Style="{StaticResource CardStyle}" Margin="0,0,0,12" Padding="14">
+                    <!-- Found devices -->
+                    <ScrollViewer Grid.Row="1" MaxHeight="172" VerticalScrollBarVisibility="Auto" Margin="0,0,0,4">
+                        <ItemsControl x:Name="DeviceCards">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <WrapPanel />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <RadioButton GroupName="LanDevices" IsChecked="{Binding IsSelected, Mode=TwoWay}" Style="{StaticResource DeviceCardStyle}" Checked="DeviceCard_Checked" AutomationProperties.Name="{Binding Name}">
+                                        <Grid Width="250">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,8,0">
+                                                <TextBlock Text="{Binding Name}" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
+                                                <TextBlock Text="{Binding Model}" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
+                                                <TextBlock Text="{Binding Address}" FontSize="11" FontFamily="Consolas" Foreground="{StaticResource TextMutedBrush}" Margin="0,2,0,0" />
+                                            </StackPanel>
+                                            <Border Grid.Column="1" CornerRadius="5" Padding="7,2" VerticalAlignment="Top" Background="{Binding BadgeBackground}" ToolTip="{Binding BadgeHint}">
+                                                <TextBlock Text="{Binding Badge}" FontSize="10.5" FontWeight="SemiBold" Foreground="{Binding BadgeForeground}" />
+                                            </Border>
+                                        </Grid>
+                                    </RadioButton>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </ScrollViewer>
+
+                    <!-- Manual address -->
+                    <Border Grid.Row="2" Style="{StaticResource CardStyle}" Margin="0,0,0,10" Padding="14,10">
+                        <Border.Visibility>
+                            <Binding ElementName="ManualIpToggle" Path="IsChecked">
+                                <Binding.Converter>
+                                    <BooleanToVisibilityConverter />
+                                </Binding.Converter>
+                            </Binding>
+                        </Border.Visibility>
                         <Grid>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                            </Grid.RowDefinitions>
-
-                            <Grid Grid.Row="0" Margin="0,0,0,10">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="2*" />
-                                    <ColumnDefinition Width="12" />
-                                    <ColumnDefinition Width="95" />
-                                    <ColumnDefinition Width="12" />
-                                    <ColumnDefinition Width="95" />
-                                    <ColumnDefinition Width="12" />
-                                    <ColumnDefinition Width="95" />
-                                    <ColumnDefinition Width="12" />
-                                    <ColumnDefinition Width="1.4*" />
-                                    <ColumnDefinition Width="12" />
-                                    <ColumnDefinition Width="1.4*" />
-                                </Grid.ColumnDefinitions>
-
-                                <StackPanel Grid.Column="0">
-                                    <TextBlock Text="LAN IP / HOST" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,4" />
-                                    <TextBox x:Name="DeviceHostBox" Text="roku-dev.local" Height="34" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Text="ECP PORT" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,4" />
-                                    <TextBox x:Name="DeviceEcpPortBox" Text="8060" Height="34" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="4">
-                                    <TextBlock Text="DEV PORT" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,4" />
-                                    <TextBox x:Name="DeviceDevPortBox" Text="80" Height="34" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="6">
-                                    <TextBlock Text="TELNET" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,4" />
-                                    <TextBox x:Name="DeviceTelnetPortBox" Text="8085" Height="34" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="8">
-                                    <TextBlock Text="DEV PASSWORD (ROKUDEV)" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,4" />
-                                    <PasswordBox x:Name="DevicePasswordBox" Height="34" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="10">
-                                    <TextBlock Text="SIGNING PASSWORD (.PKG)" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,4" />
-                                    <PasswordBox x:Name="SigningPasswordBox" Height="34" />
-                                </StackPanel>
-                            </Grid>
-
-                            <StackPanel Grid.Row="1">
-                                <WrapPanel Orientation="Horizontal">
-                                    <Button Content="Device Info" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,6" Click="DeviceInfoBtn_Click" />
-                                    <Button Content="Sideload .zip" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,6" Click="DeviceSideloadBtn_Click" />
-                                    <Button Content="Grab Screenshot" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,6" Click="DeviceScreenshotBtn_Click" />
-                                    <Button Content="Tail Telnet :8085" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,6" Click="DeviceLogsBtn_Click" />
-                                    <Button Content="Package Signed .pkg" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,6" Click="DevicePackageBtn_Click" />
-                                </WrapPanel>
-                                <TextBlock Text="Local LAN &amp; loopback only  |  Passwords stay in memory only" FontSize="11" Foreground="{StaticResource TextMutedBrush}" Margin="0,2,0,0" />
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="80" />
+                                <ColumnDefinition Width="80" />
+                                <ColumnDefinition Width="80" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Margin="0,0,10,0">
+                                <TextBlock Text="IP address or name.local" FontSize="11" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,4" />
+                                <TextBox x:Name="DeviceHostBox" Height="32" LostKeyboardFocus="DeviceHostBox_LostKeyboardFocus" />
                             </StackPanel>
+                            <StackPanel Grid.Column="1" Margin="0,0,10,0">
+                                <TextBlock Text="Remote" FontSize="11" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,4" />
+                                <TextBox x:Name="DeviceEcpPortBox" Text="8060" Height="32" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2" Margin="0,0,10,0">
+                                <TextBlock Text="Installer" FontSize="11" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,4" />
+                                <TextBox x:Name="DeviceDevPortBox" Text="80" Height="32" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="3" Margin="0,0,10,0">
+                                <TextBlock Text="Log" FontSize="11" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,4" />
+                                <TextBox x:Name="DeviceTelnetPortBox" Text="8085" Height="32" />
+                            </StackPanel>
+                            <Button Grid.Column="4" Content="Connect" Style="{StaticResource SecondaryButtonStyle}" Height="32" VerticalAlignment="Bottom" Click="DeviceInfoBtn_Click" />
                         </Grid>
                     </Border>
 
-                    <!-- Quick LAN Remote Bar -->
-                    <Border Grid.Row="2" Style="{StaticResource CardStyle}" Padding="12,10,12,6" Margin="0,0,0,12">
-                        <WrapPanel Orientation="Horizontal">
-                            <TextBlock Text="LAN REMOTE:" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" Margin="0,0,10,4" />
-                            <Button Tag="Home" Content="Home" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
-                            <Button Tag="Back" Content="Back" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
-                            <Button Tag="Up" Content="Up" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
-                            <Button Tag="Down" Content="Down" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
-                            <Button Tag="Left" Content="Left" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
-                            <Button Tag="Right" Content="Right" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
-                            <Button Tag="Select" Content="OK" Style="{StaticResource PrimaryButtonStyle}" Padding="12,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
-                            <Button Tag="Play" Content="Play" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
-                            <Button Tag="Options" Content="Options *" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,0,4" Click="LanRemoteKey_Click" />
-                        </WrapPanel>
+                    <!-- Password, actions and remote -->
+                    <Border Grid.Row="3" Style="{StaticResource CardStyle}" Margin="0,0,0,10" Padding="14,10,14,6">
+                        <StackPanel>
+                            <WrapPanel>
+                                <TextBlock Text="Dev password" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,8,6" />
+                                <PasswordBox x:Name="DevicePasswordBox" Width="140" Height="32" Margin="0,0,10,6" AutomationProperties.Name="Developer password" ToolTip="The password you chose when you turned on developer mode (user rokudev)." />
+                                <CheckBox x:Name="RememberPasswordBox" Content="Remember" VerticalAlignment="Center" Margin="0,0,16,6" Checked="RememberPasswordBox_Changed" Unchecked="RememberPasswordBox_Changed" ToolTip="Keeps the password for this Roku, encrypted by Windows for your user account. Saved after the Roku has accepted it." />
+                                <Button x:Name="SideloadBtn" Content="Build &amp; Sideload" Style="{StaticResource PrimaryButtonStyle}" Height="32" Margin="0,0,8,6" Click="DeviceSideloadBtn_Click" ToolTip="Builds the channel as it is now, installs it and shows its log." />
+                                <Button Content="Deep Link..." Style="{StaticResource SecondaryButtonStyle}" Height="32" Margin="0,0,8,6" Click="DeviceDeepLinkBtn_Click" ToolTip="Open the sideloaded channel on the Roku with a contentId and mediaType." />
+                                <Button Content="Screenshot" Style="{StaticResource SecondaryButtonStyle}" Height="32" Margin="0,0,8,6" Click="DeviceScreenshotBtn_Click" />
+                                <ToggleButton x:Name="PackageToggle" Content="Package .pkg" Style="{StaticResource ToggleChipStyle}" Height="32" Margin="0,0,0,6" ToolTip="Create the signed package for the Channel Store on this Roku." />
+                            </WrapPanel>
+                            <WrapPanel>
+                                <WrapPanel.Visibility>
+                                    <Binding ElementName="PackageToggle" Path="IsChecked">
+                                        <Binding.Converter>
+                                            <BooleanToVisibilityConverter />
+                                        </Binding.Converter>
+                                    </Binding>
+                                </WrapPanel.Visibility>
+                                <TextBlock Text="Signing password" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,8,6" />
+                                <PasswordBox x:Name="SigningPasswordBox" Width="200" Height="32" Margin="0,0,10,6" AutomationProperties.Name="Signing password" ToolTip="From genkey on this Roku. Never saved." />
+                                <Button Content="Create signed .pkg" Style="{StaticResource SecondaryButtonStyle}" Height="32" Margin="0,0,0,6" Click="DevicePackageBtn_Click" />
+                            </WrapPanel>
+                            <WrapPanel x:Name="LanRemoteBar" PreviewKeyDown="LanRemoteBar_PreviewKeyDown" TextInput="LanRemoteBar_TextInput">
+                                <TextBlock Text="Remote" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,10,4" ToolTip="Click a key, then the keyboard works as well." />
+                                <Button Tag="Home" Content="Home" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
+                                <Button Tag="Back" Content="Back" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
+                                <Button Tag="Up" Content="Up" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
+                                <Button Tag="Down" Content="Down" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
+                                <Button Tag="Left" Content="Left" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
+                                <Button Tag="Right" Content="Right" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
+                                <Button Tag="Select" Content="OK" Style="{StaticResource PrimaryButtonStyle}" Padding="12,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
+                                <Button Tag="Rev" Content="Rev" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
+                                <Button Tag="Play" Content="Play" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
+                                <Button Tag="Fwd" Content="Fwd" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
+                                <Button Tag="InstantReplay" Content="Replay" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,6,4" Click="LanRemoteKey_Click" />
+                                <Button Tag="Options" Content="Options *" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5" Margin="0,0,0,4" Click="LanRemoteKey_Click" />
+                            </WrapPanel>
+                        </StackPanel>
                     </Border>
 
-                    <!-- Split: Live Telnet Console & Device Screenshot/Info -->
-                    <Grid Grid.Row="3">
+                    <!-- Live log and debugger, screenshot -->
+                    <Grid Grid.Row="4">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="1.45*" />
-                            <ColumnDefinition Width="14" />
+                            <ColumnDefinition Width="2.1*" />
+                            <ColumnDefinition Width="12" />
                             <ColumnDefinition Width="1*" />
                         </Grid.ColumnDefinitions>
 
-                        <Border Grid.Column="0" Style="{StaticResource CardStyle}" Padding="12">
+                        <Border Grid.Column="0" Style="{StaticResource CardStyle}" Padding="12,10">
                             <DockPanel>
-                                <TextBlock DockPanel.Dock="Top" Text="LIVE TELNET CONSOLE (:8085) &amp; DEVICE LOG" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,8" />
+                                <Grid DockPanel.Dock="Top" Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Ellipse x:Name="LogStateDot" Width="8" Height="8" Fill="{StaticResource TextMutedBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="LogStateText" Text="Log stopped" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <Grid Grid.Column="1" Margin="12,0,8,0">
+                                        <TextBox x:Name="LogFilterBox" Height="28" Padding="6,3" FontSize="12" TextChanged="LogFilterBox_TextChanged" AutomationProperties.Name="Filter the log" />
+                                        <TextBlock Text="Filter" FontSize="12" Foreground="{StaticResource TextMutedBrush}" IsHitTestVisible="False" VerticalAlignment="Center" Margin="11,0,0,0">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Visibility" Value="Collapsed" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding Text, ElementName=LogFilterBox}" Value="">
+                                                            <Setter Property="Visibility" Value="Visible" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                    </Grid>
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal">
+                                        <Button x:Name="LogStartBtn" Content="Start log" Style="{StaticResource SecondaryButtonStyle}" Padding="10,4" Margin="0,0,6,0" Click="LogStartBtn_Click" ToolTip="Opens the Roku's debug console (port 8085) and keeps it open." />
+                                        <Button Content="Copy" Style="{StaticResource SecondaryButtonStyle}" Padding="10,4" Margin="0,0,6,0" Click="LogCopyBtn_Click" ToolTip="Copy the lines shown here. Serial numbers and ids are already taken out." />
+                                        <Button Content="Clear" Style="{StaticResource SecondaryButtonStyle}" Padding="10,4" Click="LogClearBtn_Click" />
+                                    </StackPanel>
+                                </Grid>
+                                <Grid DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid>
+                                        <TextBox x:Name="DebuggerBox" Height="30" Padding="6,3" FontFamily="Consolas" FontSize="12" IsEnabled="False" PreviewKeyDown="DebuggerBox_PreviewKeyDown" AutomationProperties.Name="BrightScript debugger command" />
+                                        <TextBlock Text="Debugger: print m.top, bt, var, cont ..." FontSize="12" Foreground="{StaticResource TextMutedBrush}" IsHitTestVisible="False" VerticalAlignment="Center" Margin="11,0,0,0">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Visibility" Value="Collapsed" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding Text, ElementName=DebuggerBox}" Value="">
+                                                            <Setter Property="Visibility" Value="Visible" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                    </Grid>
+                                    <StackPanel x:Name="DebuggerButtons" Grid.Column="1" Orientation="Horizontal" IsEnabled="False">
+                                        <Button Tag="break" Content="Break" Style="{StaticResource SecondaryButtonStyle}" Padding="9,4" Margin="6,0,0,0" Click="DebuggerCommand_Click" ToolTip="Stop the running channel and open the BrightScript debugger (Ctrl+C)." />
+                                        <Button Tag="cont" Content="cont" Style="{StaticResource SecondaryButtonStyle}" Padding="9,4" Margin="6,0,0,0" Click="DebuggerCommand_Click" ToolTip="Go on running" />
+                                        <Button Tag="step" Content="step" Style="{StaticResource SecondaryButtonStyle}" Padding="9,4" Margin="6,0,0,0" Click="DebuggerCommand_Click" ToolTip="Run one statement" />
+                                        <Button Tag="bt" Content="bt" Style="{StaticResource SecondaryButtonStyle}" Padding="9,4" Margin="6,0,0,0" Click="DebuggerCommand_Click" ToolTip="Show the call stack" />
+                                        <Button Tag="var" Content="var" Style="{StaticResource SecondaryButtonStyle}" Padding="9,4" Margin="6,0,0,0" Click="DebuggerCommand_Click" ToolTip="Show local variables" />
+                                    </StackPanel>
+                                </Grid>
                                 <TextBox x:Name="DeviceConsoleBox"
                                          IsReadOnly="True"
+                                         IsUndoEnabled="False"
                                          TextWrapping="Wrap"
                                          VerticalScrollBarVisibility="Auto"
                                          VerticalContentAlignment="Top"
                                          FontFamily="Consolas"
                                          FontSize="11.5"
-                                         BorderThickness="0"
-                                         Text="Ready. Enter your Roku's local mDNS host (e.g. roku-dev.local) or LAN IP, or click 'Discover LAN Devices'." />
+                                         BorderThickness="0" />
                             </DockPanel>
                         </Border>
 
-                        <Border Grid.Column="2" Style="{StaticResource CardStyle}" Padding="12">
+                        <Border Grid.Column="2" Style="{StaticResource CardStyle}" Padding="12,10">
                             <DockPanel>
-                                <TextBlock DockPanel.Dock="Top" Text="DEVICE SNAPSHOT &amp; HARDWARE INFO" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,8" />
-                                <TextBlock x:Name="DeviceSummaryText" DockPanel.Dock="Bottom" Text="No device queried yet." FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,8,0,0" />
+                                <TextBlock x:Name="DeviceSummaryText" DockPanel.Dock="Bottom" Text="No Roku selected." FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,8,0,0" />
                                 <Border Background="#0A0A09" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="6">
                                     <Grid>
                                         <Image x:Name="DeviceScreenshotImage" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" />
-                                        <TextBlock x:Name="DeviceScreenshotHint" Text="Device screenshot preview appears here." FontSize="12" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap" TextAlignment="Center" />
+                                        <TextBlock x:Name="DeviceScreenshotHint" Text="Screenshots from the Roku appear here." FontSize="12" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap" TextAlignment="Center" />
                                     </Grid>
                                 </Border>
                             </DockPanel>
@@ -720,7 +887,7 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <TextBlock x:Name="StatusText" Grid.Column="0" Text="Ready" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="StatusText" Grid.Column="0" Text="Ready" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Margin="0,0,16,0" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" />
                 <TextBlock x:Name="RuntimePathText" Grid.Column="1" Text="Runtime CLI Ready" FontSize="11" FontFamily="Consolas" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" />
             </Grid>
         </Border>

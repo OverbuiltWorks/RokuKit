@@ -1,106 +1,103 @@
-# RokuKit (`v0.2.0`)
+# RokuKit
 
-Local Windows build, simulation, certification audit, and LAN hardware studio for Roku BrighterScript and SceneGraph channels. Published by [Overbuilt Works](https://overbuiltworks.com).
+**Build and test Roku channels on Windows, before you touch a Roku. Then sideload and debug on the real one in a click.**
 
-![RokuKit Desktop Studio showing the 1080p SceneGraph visual simulator viewport, clickable Roku remote, and live simulation trace](docs/screenshots/rokukit-studio-simulator.png)
+RokuKit runs your BrighterScript / SceneGraph channel on your PC at 1080p, checks it against the Channel Store's rules, and connects to the Roku in your living room when you are ready. Free and open source (MIT), from [Overbuilt Works](https://overbuiltworks.com).
 
-*RokuKit Studio (`v0.2.0`): live 1080p SceneGraph visual simulator, clickable Roku remote, certification audit, BrightScript unit tests, LAN hardware bridge, and MCP server.*
+![RokuKit Studio: a channel running at 1080p with the SceneGraph inspector open and a node outlined on the screen](docs/screenshots/rokukit-studio-simulator.png)
 
-## What It Does
+## What you get
 
-- **Build & Package (`rokukit build`):** Compiles BrighterScript (`.bs`, `.brs`, SceneGraph `.xml`) with `brighterscript`, requires 0 compile errors, blocks symlinks/junctions, zip-slip paths, and personal path/secret leaks, and writes a Roku `.zip` archive via `fflate`.
-- **Certification Audit (`rokukit check`):** Runs `brighterscript`, `@rokucommunity/bslint`, and static Roku Channel Store checks:
-  - Required `manifest` keys and numeric version fields (`major_version`, `minor_version`, `build_version`)
-  - Bounded header reads for PNG/JPEG pixel dimensions on FHD/HD icons (`540x405`, `290x218`) and splash screens (`1920x1080`, `1280x720`)
-  - Texture dimension cap (`<= 2048x2048`) and package zip size budget (`<= 4 MB`)
-  - Deep-link manifest flag (`supports_input_launch=1`) and `contentId` / `mediaType` handling in `source/`
-  - Deprecated SDK1 APIs, stray `stop` statements, symlink/junction escapes, and personal path/secret scans
-- **Local BrightScript Unit Tests (`rokukit test`):** Transpiles BrighterScript and runs `sub Test*()` cases locally on Windows in an isolated worker thread via `brs`, with `assertEqual`, `assertTrue`, `assertFalse`, and `assertContains`.
-- **SceneGraph Visual Simulator (`rokukit run`):** Runs the channel's own `Main`, builds its scene and draws it at up to 1080p: PNG sprites with alpha, tint, scale, rotation and mirroring, nine-patch cards, the channel's TrueType fonts, animations, timers and Task nodes, or `roScreen` drawing. Driven by D-pad scripts (`up`, `down`, `left`, `right`, `select`, `back`, `play`, `options`, `info`, `wait`, `deeplink`, `screenshot`, `assert-text`). `--contact-sheet` puts all frames on one page. Reports script errors with file and line, and text that is cut off, overlaps or leaves the safe area. Time is simulated, so the same script gives the same pictures.
-- **Party tests (`rokukit party-test`):** Plays a channel that hosts phones: several virtual phones join, answer, vote, tap, draw, drop out and come back over a relay on this computer, while TV frames are captured.
-- **Network SDK for channels (`sdk/`, `rokukit sdk`):** BrighterScript for HTTP with JSON, a long-poll room host, WebSocket (RFC 6455) over `roStreamSocket`, LAN discovery, and QR codes made on the TV.
-- **RokuCast (`rokukit cast`, `RokuCastBridge`, `RokuCastPlayer`):** Streams the picture and sound of a desktop app to a Roku TV on the LAN, with pairing code and remote keys back.
-- **Physical Roku LAN Bridge (`rokukit device`):** Talks to Developer-Mode Roku devices on the local LAN using SSDP discovery, ECP (`:8060`), RFC 7616 HTTP Digest Auth (`/plugin_install`, `/plugin_inspect`, `/plugin_package`), and bounded Telnet `:8085` log capture.
-- **Stdio MCP Server (`rokukit mcp`):** JSON-RPC 2.0 stdio server exposing `build_channel`, `cert_check`, `run_tests`, `run_channel_script`, `party_test`, `device_info`, `device_install`, `device_keypress`, and `device_logs`.
-- **Windows Desktop Studio (`src/RokuKit.App`):** Native `.NET 10` WPF app with a 16:9 simulated viewport, clickable Roku remote, certification checklist, unit test runner, LAN hardware tab, and 1-click MCP config copy.
+**See your channel instantly.** The simulator runs your channel's own `Main`, scene, timers, animations and Tasks, and keeps it running. Press a key on the remote or on your keyboard and the new picture is there in about 10 ms (measured with the sample channel).
 
-## Prerequisites
+**Save and look.** With *Auto-reload on save*, the channel rebuilds and returns to the screen you were on. If the code does not compile, you see the error and the last good version keeps running.
 
-- Windows 10/11 (x64)
-- **Node.js 20+** on `PATH` (used by both the CLI and Desktop Studio)
-- **.NET 10 SDK** (only required when building from source; portable releases bundle or target the .NET 10 Windows Desktop runtime)
+**Look inside.** The SceneGraph inspector shows the live node tree: ids, bounds, text, state and focus. Select a node and it is outlined on the screen.
 
-## Quick Start (From Source)
+**Find certification problems before Roku does.** 19 checks cover the manifest, icon and splash sizes, deep links, launch beacon, package size, deprecated APIs, compiler and lint errors. Test deep links with your own `contentId` and `mediaType`, both at launch and while the channel runs.
 
-### 1. Build and Test the Node Runtime CLI
+**One click to a real Roku.** Rokus in your network appear as cards with the names you gave them. *Build & Sideload* builds the current code, installs it and shows its log, live, with a BrightScript debugger prompt next to it.
+
+**Let your coding agent do it.** The built-in MCP server gives Claude, Cursor and other clients 9 tools to build, check, test, run and sideload channels.
+
+![The Physical Roku tab: a device card, the remote, and the live debug console stopped in the BrightScript debugger](docs/screenshots/rokukit-studio-device.png)
+
+*The Physical Roku tab, here connected to a stand-in device.*
+
+## Get started
+
+You need Windows 10 or 11 (x64), [Node.js 20+](https://nodejs.org) and the [.NET 10 SDK](https://dotnet.microsoft.com/download).
 
 ```powershell
 cd runtime
 npm install
 npm run build
-npm test
+cd ..
+dotnet build RokuKit.sln -c Release
+src\RokuKit.App\bin\Release\net10.0-windows\RokuKit.App.exe
 ```
 
-### 2. Run CLI Commands Against the Included Sample Channel
+The Studio opens with a sample channel running. Choose your own with **Browse...**: the folder that holds your `manifest`.
+
+### Keyboard
+
+Click the simulated screen, then:
+
+| Key | Roku remote |
+| --- | --- |
+| Arrow keys | Up, Down, Left, Right |
+| Enter | OK |
+| Esc or Backspace | Back |
+| Home | Home (opens the channel again) |
+| Space | Play / Pause |
+| `*` | Options |
+| I | Info |
+
+The same keys drive a real Roku after you click a key in the Physical Roku tab.
+
+### Connect your Roku
+
+1. Turn on developer mode. On the Roku remote press **Home** 3 times, **Up** 2 times, then **Right, Left, Right, Left, Right**, and choose a password.
+2. Open **Physical Roku** in the Studio and click your device. If it does not appear, type its address under **Manual IP**.
+3. Enter the developer password and click **Build & Sideload**.
+
+If the remote buttons are refused, open *Settings > System > Advanced system settings > Control by mobile apps* on the Roku and allow network access.
+
+## Certification audit
+
+![The certification audit with 19 passed checks](docs/screenshots/rokukit-studio-cert.png)
+
+`rokukit check` runs the same 19 checks on the command line and in CI. It fails with a non-zero exit code when something would be rejected. It finds what can be found without a device; Roku's own review also looks at things such as playback and performance on real hardware.
+
+## Command line
+
+Everything in the Studio is also a command. Add `--json` for output that scripts can read.
 
 ```powershell
 node runtime/dist/cli.js check samples/hello-channel
-node runtime/dist/cli.js test samples/hello-channel
-node runtime/dist/cli.js build samples/hello-channel --out samples/hello-channel/dist/hello-channel.zip
-node runtime/dist/cli.js run samples/hello-channel --out-dir samples/hello-channel/dist/sim-frames
+node runtime/dist/cli.js test  samples/hello-channel
+node runtime/dist/cli.js build samples/hello-channel --out hello-channel.zip
+node runtime/dist/cli.js run   samples/hello-channel --contact-sheet
+node runtime/dist/cli.js device discover --details
 ```
 
-### 3. Build and Test the .NET 10 Desktop Studio
+| Command | What it does |
+| --- | --- |
+| `build` | Compiles BrighterScript and writes a clean `.zip` |
+| `check` | The certification audit |
+| `test` | Runs `sub Test*()` unit tests with `assertEqual`, `assertTrue`, `assertFalse`, `assertContains` |
+| `run` | Plays a script of keys and saves screenshots. Time is simulated, so the same script always gives the same pictures |
+| `serve-sim` | Keeps one channel running and talks JSON lines on stdin/stdout, for editors and tools. The Studio uses it |
+| `party-test` | Plays a channel that phones join, with virtual phones |
+| `device` | `discover`, `info`, `keypress`, `launch`, `install`, `screenshot`, `package`, `logs` |
+| `sdk`, `cast` | Network and QR code helpers for channels; a desktop app's picture on the TV |
+| `mcp` | The MCP server |
 
-```powershell
-dotnet build RokuKit.sln -c Release
-dotnet test RokuKit.sln -c Release --no-build
-```
+Run `node runtime/dist/cli.js --help` for all options.
 
-Run `src\RokuKit.App\bin\Release\net10.0-windows\RokuKit.App.exe` to open the desktop studio.
+## MCP server
 
-## Standalone Portable Release Layout
-
-When packaged as a standalone zip, keep this layout intact:
-
-```text
-RokuKit/
-  RokuKit.App.exe
-  runtime/
-    dist/cli.js
-    assets/
-    node_modules/
-  sdk/
-  samples/
-    hello-channel/
-```
-
-`RokuKit.App.exe` resolves `runtime\dist\cli.js` and `samples\hello-channel\` relative to its own executable directory first, then falls back to walking parent directories in source checkouts. If `node` is not installed or not on `PATH`, RokuKit reports that explicitly instead of failing with a raw OS error.
-
-## What the simulator does not do
-
-It shows layout, logic and network behaviour, not the speed of a device. Before a release, sideload the channel (`rokukit device install`).
-
-- Nodes such as `RowList`, `MarkupGrid`, `Keyboard` and dialogs are drawn as a labelled outline, and the run reports them. Frames never quietly leave something out.
-- Pictures are PNG. JPEG and WebP are reported as not shown.
-- One long-running Task at a time runs as on a device. A second one started meanwhile holds up the first until it ends, and the run says so. `Main` waits as well while a Task runs: a channel whose Task never ends should also listen to `roInput` in that Task.
-- System fonts look different: Roku's own font may not be redistributed, so the open font Fredoka stands in. Fonts in the package are drawn as they are.
-- `try`/`catch` and `continue` are not known to the interpreter.
-
-## Channels that phones join
-
-```powershell
-node runtime/dist/cli.js sdk <projectDir>
-node runtime/dist/cli.js party-test samples/party-channel --script samples/party-channel/tests/party.json
-```
-
-`sdk` copies `rokukit-net.bs`, `rokukit-qr.bs`, `RkQr` and a few shapes into a channel; `--check` tells whether they are up to date. The messages between TV, relay and phones are in [docs/PARTY-PROTOCOL.md](docs/PARTY-PROTOCOL.md). `samples/party-channel` is a complete small game.
-
-## A desktop app on the TV
-
-See [docs/ROKUCAST.md](docs/ROKUCAST.md). H.264 and AAC come from the app itself, or from an ffmpeg you installed; RokuKit does not include ffmpeg.
-
-## MCP Configuration
+Copy the configuration from the Studio's **MCP Server** tab, or write it yourself:
 
 ```json
 {
@@ -108,35 +105,48 @@ See [docs/ROKUCAST.md](docs/ROKUCAST.md). H.264 and AAC come from the app itself
     "rokukit": {
       "command": "node",
       "args": ["<path-to-RokuKit>/runtime/dist/cli.js", "mcp"],
-      "env": {
-        "ROKUKIT_MCP_ROOTS": "<path-to-your-channels>"
-      }
+      "env": { "ROKUKIT_MCP_ROOTS": "<path-to-your-channels>" }
     }
   }
 }
 ```
 
-Every MCP path argument (`projectDir`, `outZip`, `outDir`, `zipPath`) must resolve—after following symlinks and NTFS junctions, including dangling ones—inside `ROKUKIT_MCP_ROOTS` (separate multiple folders with `;` on Windows). When unset, only the MCP server's working directory is allowed. The Studio's MCP tab keeps `ROKUKIT_MCP_ROOTS` updated with both the active channel folder and workspace root.
+The 9 tools are `build_channel`, `cert_check`, `run_tests`, `run_channel_script`, `party_test`, `device_info`, `device_install`, `device_keypress` and `device_logs`. They can read and write only inside `ROKUKIT_MCP_ROOTS` (several folders separated by `;`).
 
-## Environment Variables
+## What the simulator does not do
 
-| Variable | Purpose |
+It shows layout, logic and network behaviour, not the speed of a device. Sideload before you release.
+
+- `RowList`, `MarkupGrid`, `Keyboard`, dialogs and some other built-in nodes are drawn as a labelled outline, and the log says so. Nothing is left out silently.
+- Pictures are PNG. JPEG, WebP and pictures from the network are reported as not shown.
+- One long-running Task at a time runs as on a device. A second one holds up the first until it ends, and `Main` waits while a Task runs.
+- Roku's system font may not be redistributed, so the open font Fredoka stands in. Fonts in your package are drawn as they are.
+- `try`/`catch` and `continue` are not known to the interpreter.
+- Without `--allow-local-net` a simulated channel has no network.
+
+## More
+
+- **Channels that phones join:** `samples/party-channel` is a complete small game, `rokukit sdk <projectDir>` copies the helpers into yours. See [docs/PARTY-PROTOCOL.md](docs/PARTY-PROTOCOL.md).
+- **A desktop app on the TV:** [docs/ROKUCAST.md](docs/ROKUCAST.md). It can use an ffmpeg you installed; RokuKit does not include one.
+- **How it works inside:** [ARCHITECTURE.md](ARCHITECTURE.md).
+
+| Environment variable | Purpose |
 | --- | --- |
-| `ROKUKIT_DEV_PASSWORD` | Roku developer password. Preferred over `--password` so the secret does not appear in process command lines. |
-| `ROKUKIT_SIGNING_PASSWORD` | Hardware signing password for `device package`. |
-| `ROKUKIT_MCP_ROOTS` | Semicolon-delimited folders the MCP server is permitted to read and write. |
-| `ROKUKIT_BRS_TIMEOUT_MS` | Per-run BrightScript worker timeout in milliseconds (default `15000`, clamped `250..600000`). |
+| `ROKUKIT_DEV_PASSWORD` | Developer password for `device` commands. Better than `--password`, which other programs can see |
+| `ROKUKIT_SIGNING_PASSWORD` | Signing password for `device package` |
+| `ROKUKIT_MCP_ROOTS` | Folders the MCP server may use |
+| `ROKUKIT_BRS_TIMEOUT_MS` | Time limit for a script that does not answer (default `15000`) |
 
-## Security Boundaries
+Packaging a portable copy: keep `RokuKit.App.exe` next to `runtime/` (with `dist`, `assets` and `node_modules`), `sdk/` and `samples/`.
 
-- **No network for simulated channels:** every connection fails unless you pass `--allow-local-net`. Then a channel reaches this computer only (loopback); LAN, internet and metadata addresses stay refused, redirects are not followed, and broadcasts stay on this computer. `--map-host api.example.com=http://127.0.0.1:8787` leads a name to a server here; it cannot point anywhere else. `party-test` works this way.
+## Security and privacy
 
-- **LAN-only device access:** Refuses public IPs, cloud metadata ranges (`169.254.0.0/16`, `*.internal`), `0.0.0.0/8`, link-local IPv6 (`fe80::/10`), and encoded/mapped SSRF bypasses. `.local` hostnames are resolved via `resolveLanHost`, every address is checked, and sockets connect to the pinned IP while preserving the HTTP `Host` header. HTTP redirects are never followed.
-- **No untrusted project code execution during build/check:** `bsconfig.json` `require`, `plugins`, `deploy`, `watch`, `incrementBuildNumber`, and `bslint` auto-fix are disabled by RokuKit when invoking BrighterScript.
-- **Process isolation:** BrightScript runs inside a timed worker thread (`worker.terminate()` on timeout). Studio child processes run in a Windows `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object so no `node.exe` process is orphaned on exit or crash.
-- **Privacy:** Developer and signing passwords stay in memory / child environment variables only and are redacted from errors. Device serial numbers, MACs, UDNs, and user-chosen device names are stripped or redacted.
+- **Passwords:** kept in memory. If you tick *Remember*, the developer password is stored encrypted with Windows DPAPI for your user account, after the Roku has accepted it. Signing passwords are never stored.
+- **Names and serial numbers:** the name you gave your Roku is shown in the Studio, and on the command line only with `--local-names`. It never goes through MCP, and RokuKit does not write it to the log. Serial numbers, MAC addresses and ids are left out of every answer and blanked in device logs.
+- **Network:** device commands reach local network addresses only. Names are resolved once and checked, and redirects are not followed.
+- **Your channel's code:** `bsconfig.json` plugins and scripts are not run. Simulated channels run in a worker with a time limit, see only their own files, and have no network unless you allow this computer's.
+- Report a problem to `support@overbuiltworks.com`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
-Published by [Overbuilt Works](https://overbuiltworks.com) (`support@overbuiltworks.com`).
+MIT, see [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

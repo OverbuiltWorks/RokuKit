@@ -2,6 +2,8 @@
 // Worker that runs a whole channel: Main, its scene, tasks and network, until the caller stops it.
 import { parentPort, workerData, MessagePort } from "worker_threads";
 import { Writable } from "stream";
+import * as zlib from "zlib";
+import { changedRects, packRects } from "./frameDelta";
 import { aa, extendBrsObjects, BrsObjects, fn, InterpreterModule, invalid, Native, patchInterpreter, readChannelFile, RoAssociativeArray, str, toBrs, toJs } from "./brsNative";
 import { drawObjects, encodePng, Fonts, Images, Screen, SeenText } from "./liveDraw";
 import { Net, netObjects, Registry } from "./liveNet";
@@ -159,7 +161,7 @@ async function run(): Promise<void> {
   };
   world.defineGlobals();
 
-  const shot = (width: number, height: number): { surface: Surface; texts: SeenText[] } => {
+  const shot = (width: number, height: number, into?: Surface | null): { surface: Surface; texts: SeenText[] } => {
     if (screen && !graph.shown) {
       const s: Screen = screen;
       const out = new Surface(width, height);
@@ -167,7 +169,9 @@ async function run(): Promise<void> {
       out.blit(s.front, scale(kx, ky), { blend: false });
       return { surface: out, texts: s.frontTexts.map((t) => ({ ...t, x: t.x * kx, y: t.y * ky, w: t.w * kx, h: t.h * ky })) };
     }
-    return world.asRender(() => graph.render(width, height, () => videoFrame));
+    const drawn = world.asRender(() => graph.render(width, height, () => videoFrame, into));
+    lastTexts = drawn.texts;
+    return drawn;
   };
   const info = () => ({
     engine: graph.shown ? "scenegraph" : screen ? "screen" : "none",
@@ -179,7 +183,30 @@ async function run(): Promise<void> {
     video: [...graph.videos.keys()].map((n) => ({ url: graph.videos.get(n)?.url ?? "", state: n.js("state"), position: n.js("position") })),
     registry: registry.sections,
     frames: screen?.frames ?? 0,
+    design: graph.shown || !screen ? data.design : { w: screen.front.width, h: screen.front.height },
   });
+
+  // For a viewer that stays connected: only what changed since the picture it has, and nothing while nothing can have changed.
+  let last: { surface: Surface; activity: number } | null = null;
+  /** The picture before that one: its memory is used again, or 8 MB would be thrown away with every frame. */
+  let spare: Surface | null = null;
+  const delta = (width: number, height: number, how: string): Record<string, unknown> => {
+    const activity = world.activity;
+    // Nothing is on the screen yet, or the scene has closed.
+    if (!graph.shown && !screen) return { rects: [] };
+    const full = how === "full";
+    if (how === "changes" && last && last.activity === activity) return { rects: [] };
+    const plainScreen = screen && !graph.shown ? (screen as Screen) : null;
+    // A 2D screen goes out in its own size; the viewer enlarges it.
+    const surface = plainScreen ? new Surface(plainScreen.front.width, plainScreen.front.height, plainScreen.front.data.slice()) : shot(width, height, spare).surface;
+    const texts = plainScreen ? plainScreen.frontTexts : lastTexts;
+    const same = !full && last && last.surface.width === surface.width && last.surface.height === surface.height;
+    const rects = same ? changedRects(last!.surface, surface) : [[0, 0, surface.width, surface.height] as [number, number, number, number]];
+    spare = last?.surface ?? null;
+    last = { surface, activity };
+    return { rects, width: surface.width, height: surface.height, texts, data: rects.length ? new Uint8Array(zlib.deflateSync(packRects(surface, rects), { level: 1 })) : null };
+  };
+  let lastTexts: SeenText[] = [];
 
   world.onHost = (m: HostToWorker) => {
     if (m.t === "net") {
@@ -194,6 +221,8 @@ async function run(): Promise<void> {
       for (const p of inputs) p.push(new InputEvent(m.info));
       if (inputs.length && inputs.every((p) => world.heldUp(p))) world.warn("deep link: Main waits for it, but in this simulator Main goes on only after the running Task has ended. On a device it arrives. Create a roInput in the Task as well to test it here.");
       if (!inputs.length) world.warn("deep link: the channel is running and has no roInput to receive it");
+    } else if (m.t === "delta") {
+      world.tell({ t: "reply", id: m.id, value: { ...delta(m.width, m.height, m.how), ...info() } });
     } else if (m.t === "shot") {
       const { surface, texts } = shot(m.width, m.height);
       world.tell({ t: "reply", id: m.id, value: { png: m.png ? new Uint8Array(encodePng(surface)) : null, texts, ...info() } });
