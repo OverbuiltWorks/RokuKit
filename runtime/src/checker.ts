@@ -389,7 +389,7 @@ export async function checkChannel(projectDirInput: string): Promise<CheckResult
         name: "Deep-Link Source Handler",
         category: "deeplink",
         status: "fail",
-        message: `Source code in source/ does not handle required deep-link parameter(s): ${missingFields}.`,
+        message: `Source code in source/ does not handle required deep-link ${missingFields.includes(",") ? "parameters" : "parameter"}: ${missingFields}.`,
         file: "source/",
       });
     } else {
@@ -603,7 +603,7 @@ export async function checkChannel(projectDirInput: string): Promise<CheckResult
         status: bsErrors > 0 ? "fail" : "pass",
         message:
           bsErrors > 0
-            ? `BrighterScript reported ${bsErrors} compile error(s).`
+            ? `BrighterScript reported ${bsErrors} compile ${bsErrors === 1 ? "error" : "errors"}.`
             : "BrighterScript compiled channel cleanly with 0 errors.",
       });
 
@@ -614,9 +614,9 @@ export async function checkChannel(projectDirInput: string): Promise<CheckResult
         status: lintErrors > 0 ? "fail" : lintWarnings > 0 ? "warn" : "pass",
         message:
           lintErrors > 0
-            ? `bslint reported ${lintErrors} error(s) and ${lintWarnings} warning(s).`
+            ? `bslint reported ${lintErrors} ${lintErrors === 1 ? "error" : "errors"} and ${lintWarnings} ${lintWarnings === 1 ? "warning" : "warnings"}.`
             : lintWarnings > 0
-              ? `bslint reported ${lintWarnings} warning(s) and 0 errors.`
+              ? `bslint reported ${lintWarnings} ${lintWarnings === 1 ? "warning" : "warnings"} and 0 errors.`
               : "bslint passed with 0 errors and 0 warnings.",
       });
     } catch (err) {

@@ -266,7 +266,7 @@ async function main(): Promise<void> {
       if (asJson) {
         process.stdout.write(`${JSON.stringify({ ok: true, devices }, null, 2)}\n`);
       } else {
-        process.stdout.write(`Discovered ${devices.length} Roku device(s)\n`);
+        process.stdout.write(`Discovered ${devices.length} Roku ${devices.length === 1 ? "device" : "devices"}\n`);
         for (const d of devices) {
           process.stdout.write(`  ${d.ip}:${d.port} (${d.server})\n`);
         }

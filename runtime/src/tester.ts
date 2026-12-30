@@ -211,7 +211,7 @@ async function runUnitTestsInStaging(
         stdout: [],
         stderr: sourceErrors.map((e) => e.message),
         durationMs: Date.now() - started,
-        error: `Source compilation failed with ${sourceErrors.length} error(s)`,
+        error: `Source compilation failed with ${sourceErrors.length} ${sourceErrors.length === 1 ? "error" : "errors"}`,
       };
     }
 

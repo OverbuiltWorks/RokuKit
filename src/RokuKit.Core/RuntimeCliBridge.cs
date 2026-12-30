@@ -284,9 +284,19 @@ public sealed partial class RuntimeCliBridge : IDisposable
         int width = 1280,
         int height = 720,
         bool contactSheet = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        (string ContentId, string MediaType)? deepLink = null)
     {
         var steps = new List<Dictionary<string, object>>();
+        if (deepLink is { } dl)
+        {
+            steps.Add(new Dictionary<string, object>
+            {
+                ["action"] = "deeplink",
+                ["contentId"] = dl.ContentId,
+                ["mediaType"] = dl.MediaType,
+            });
+        }
         foreach (var rawKey in keySequence.Take(contactSheet ? MaxContactSheetKeys : 450))
         {
             if (RemoteKeyValidator.TryNormalizeSimulatorAction(rawKey, out var action))

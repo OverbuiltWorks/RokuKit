@@ -49,6 +49,7 @@ public partial class MainWindow : Window
 
     private int _simWidth = 1920;
     private int _simHeight = 1080;
+    private (string ContentId, string MediaType)? _simDeepLink;
     private string? _lastBuiltZip;
     private bool _isBusy;
 
@@ -56,6 +57,7 @@ public partial class MainWindow : Window
     {
         _initialTab = initialTab;
         InitializeComponent();
+        ClampWindowToWorkArea();
 
         CertChecksList.ItemsSource = _certRows;
         TestsList.ItemsSource = _testRows;
@@ -112,6 +114,25 @@ public partial class MainWindow : Window
                 // best effort temp cleanup
             }
         };
+    }
+
+    private static string FormatCount(int count, string singular, string plural)
+        => $"{count} {(count == 1 ? singular : plural)}";
+
+    private void ClampWindowToWorkArea()
+    {
+        var workArea = SystemParameters.WorkArea;
+        if (workArea.Width <= 0 || workArea.Height <= 0)
+        {
+            return;
+        }
+
+        var maxWidth = Math.Max(640, workArea.Width - 24);
+        var maxHeight = Math.Max(480, workArea.Height - 24);
+        if (MinWidth > maxWidth) MinWidth = maxWidth;
+        if (MinHeight > maxHeight) MinHeight = maxHeight;
+        if (Width > maxWidth) Width = maxWidth;
+        if (Height > maxHeight) Height = maxHeight;
     }
 
     internal void ReportUnhandledError(Exception ex)
@@ -219,13 +240,14 @@ public partial class MainWindow : Window
             ("cert_check", "Runs bsc, bslint, manifest/PNG header dimension checks, deep links, and privacy scan."),
             ("run_tests", "Executes BrightScript unit tests offline inside the embedded interpreter."),
             ("run_channel_script", "Runs deterministic D-pad remote scripts and captures PNG viewport frames."),
-            ("party_test", "Plays a channel that hosts phones with virtual ones over a local relay, and returns TV frames."),
+            ("party_test", "Runs a channel's tests/party.json script with virtual companion phones over a local relay and captures TV frames."),
             ("device_info", "Queries LAN Roku ECP device-info while redacting serial numbers and private IDs."),
             ("device_install", "Sideloads a compiled channel .zip onto a Developer-Mode Roku via HTTP Digest Auth."),
             ("device_keypress", "Sends validated Roku ECP remote keypresses over LAN."),
             ("device_logs", "Captures bounded, serial-redacted debug logs from Telnet port 8085."),
         };
 
+        McpToolsHeading.Text = $"EXPOSED MCP TOOLS ({toolSpecs.Length})";
         McpToolsGrid.Children.Clear();
         foreach (var (name, desc) in toolSpecs)
         {
@@ -336,8 +358,13 @@ public partial class MainWindow : Window
         {
             ProjectPathBox.Text = FormatDisplayPath(dialog.FolderName);
             _simKeyHistory.Clear();
+            _simDeepLink = null;
             _lastBuiltZip = null;
             _lastBuiltProjectDir = null;
+            _certRows.Clear();
+            _testRows.Clear();
+            CertEmptyState.Visibility = Visibility.Visible;
+            TestsEmptyState.Visibility = Visibility.Visible;
             UpdateSidebarManifestSummary(dialog.FolderName);
             RefreshMcpConfigText();
             StatusText.Text = $"Selected channel: {Path.GetFileName(dialog.FolderName)}";
@@ -364,8 +391,8 @@ public partial class MainWindow : Window
                 _lastBuiltZip = res.OutputZip;
                 _lastBuiltProjectDir = projectDir;
                 var kb = res.SizeBytes / 1024.0;
-                StatusText.Text = $"Built {Path.GetFileName(res.OutputZip)} ({res.FileCount} files, {kb:F1} KB) in {res.DurationMs} ms";
-                AppendSimLog($"[BUILD] Packed {res.FileCount} files ({kb:F1} KB) -> {res.OutputZip}");
+                StatusText.Text = $"Built {Path.GetFileName(res.OutputZip)} ({FormatCount(res.FileCount, "file", "files")}, {kb:F1} KB) in {res.DurationMs} ms";
+                AppendSimLog($"[BUILD] Packed {FormatCount(res.FileCount, "file", "files")} ({kb:F1} KB) -> {res.OutputZip}");
             }
             else
             {
@@ -427,9 +454,11 @@ public partial class MainWindow : Window
                 _certRows.Add(new CertRuleRow(c.Id, c.Name, c.Message, c.LocationText, label, fg, bg));
             }
 
+            CertEmptyState.Visibility = _certRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
             StatusText.Text = res.Ok
                 ? $"Certification audit passed ({res.Summary.Passed}/{res.Summary.TotalChecks} checks, 0 errors)"
-                : $"Certification audit found {res.Summary.Errors} error(s) and {res.Summary.Warnings} warning(s)";
+                : $"Certification audit found {FormatCount(res.Summary.Errors, "error", "errors")} and {FormatCount(res.Summary.Warnings, "warning", "warnings")}";
         }
         catch (Exception ex)
         {
@@ -488,9 +517,11 @@ public partial class MainWindow : Window
                     t.Passed ? passBg : failBg));
             }
 
+            TestsEmptyState.Visibility = _testRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
             var outputLines = new List<string>
             {
-                $"Completed {res.Summary.Passed}/{res.Summary.Total} tests ({res.Summary.Assertions} assertions) in {res.DurationMs} ms.",
+                $"Completed {res.Summary.Passed}/{res.Summary.Total} tests ({FormatCount(res.Summary.Assertions, "assertion", "assertions")}) in {res.DurationMs} ms.",
             };
             outputLines.AddRange(res.Stdout);
             outputLines.AddRange(res.Stderr);
@@ -523,16 +554,14 @@ public partial class MainWindow : Window
     private async void ResetSimBtn_Click(object sender, RoutedEventArgs e)
     {
         _simKeyHistory.Clear();
+        _simDeepLink = null;
         await RefreshSimulationAsync();
     }
 
     private async void DeepLinkSimBtn_Click(object sender, RoutedEventArgs e)
     {
         _simKeyHistory.Clear();
-        _simKeyHistory.Add("Down");
-        _simKeyHistory.Add("Down");
-        _simKeyHistory.Add("Select");
-        _simKeyHistory.Add("Select");
+        _simDeepLink = ("demo-003", "episode");
         await RefreshSimulationAsync();
     }
 
@@ -576,6 +605,7 @@ public partial class MainWindow : Window
         if (string.Equals(key, "Home", StringComparison.OrdinalIgnoreCase))
         {
             _simKeyHistory.Clear();
+            _simDeepLink = null;
         }
         else
         {
@@ -602,10 +632,11 @@ public partial class MainWindow : Window
         try
         {
             var outDir = _framesDir;
-            var res = await _bridge.RunSimulationAsync(projectDir, _simKeyHistory, outDir, _simWidth, _simHeight);
+            var res = await _bridge.RunSimulationAsync(projectDir, _simKeyHistory, outDir, _simWidth, _simHeight, deepLink: _simDeepLink);
             if (res.Ok && res.Screenshots.Count > 0 && File.Exists(res.Screenshots[^1]))
             {
-                SimViewportImage.Source = LoadBitmapNoLock(res.Screenshots[^1]);
+                var framePath = res.Screenshots[^1];
+                SimViewportImage.Source = await Task.Run(() => LoadBitmapNoLock(framePath));
                 SimPlaceholderText.Visibility = Visibility.Collapsed;
                 SimTelemetryText.Text = $"{res.ChannelTitle}  |  {res.Width}x{res.Height}  |  View: {res.FinalState.ActiveView}  |  Status: {res.FinalState.StatusBanner}";
                 UpdateSidebarManifestSummary(projectDir);
@@ -614,7 +645,7 @@ public partial class MainWindow : Window
                 SimLogBox.Text = string.Join(Environment.NewLine, lines);
                 foreach (var problem in res.Problems.Concat(res.Layout))
                 {
-                    AppendSimLog($"[LOOK AT] {problem}");
+                    AppendSimLog($"[WARN] {problem}");
                 }
                 StatusText.Text = $"Simulator ready ({res.Width}x{res.Height}, {res.DurationMs} ms)";
             }
@@ -637,30 +668,30 @@ public partial class MainWindow : Window
 
     private async void ContactSheetBtn_Click(object sender, RoutedEventArgs e)
     {
-        await RunIntoViewportAsync("Drawing the contact sheet...", async projectDir =>
+        await RunIntoViewportAsync("Rendering contact sheet...", async projectDir =>
         {
-            var res = await _bridge.RunSimulationAsync(projectDir, _simKeyHistory, _framesDir, 1920, 1080, contactSheet: true);
-            var lines = res.Steps.Select(s => $"#{s.Index + 1} [{s.Action}] {s.Detail}").Concat(res.Problems.Concat(res.Layout).Select(p => $"[LOOK AT] {p}"));
-            return (res.Ok, res.ContactSheets, lines, $"Contact sheet: {res.Screenshots.Count} screens ({res.DurationMs} ms)", res.Error);
+            var res = await _bridge.RunSimulationAsync(projectDir, _simKeyHistory, _framesDir, 1920, 1080, contactSheet: true, deepLink: _simDeepLink);
+            var lines = res.Steps.Select(s => $"#{s.Index + 1} [{s.Action}] {s.Detail}").Concat(res.Problems.Concat(res.Layout).Select(p => $"[WARN] {p}"));
+            return (res.Ok, res.ContactSheets, lines, $"Contact sheet: {FormatCount(res.Screenshots.Count, "screen", "screens")} ({res.DurationMs} ms)", res.Error);
         });
     }
 
     private async void PartyTestBtn_Click(object sender, RoutedEventArgs e)
     {
-        await RunIntoViewportAsync("Playing with virtual phones...", async projectDir =>
+        await RunIntoViewportAsync("Running party test with virtual phones...", async projectDir =>
         {
             var script = RuntimeCliBridge.FindPartyScript(projectDir);
             if (script is null)
             {
-                return (false, new List<string>(), Array.Empty<string>(), string.Empty, "This channel has no tests/party.json. See docs/PARTY-PROTOCOL.md and samples/party-channel.");
+                return (false, new List<string>(), Array.Empty<string>(), string.Empty, "No tests/party.json found in this channel. See docs/PARTY-PROTOCOL.md or samples/party-channel.");
             }
             var res = await _bridge.RunPartyTestAsync(projectDir, script, Path.Combine(_framesDir, "party"));
-            var lines = res.Steps.Select(s => $"#{s.Index + 1} [{(s.Ok ? "OK" : "FAIL")}] {s.Action}: {s.Detail}").Concat(res.Problems.Concat(res.Layout).Select(p => $"[LOOK AT] {p}"));
-            return (res.Ok, res.Sheets, lines, $"Party test passed: {res.Steps.Count} steps, room {res.Code} ({res.DurationMs} ms)", res.Error);
+            var lines = res.Steps.Select(s => $"#{s.Index + 1} [{(s.Ok ? "OK" : "FAIL")}] {s.Action}: {s.Detail}").Concat(res.Problems.Concat(res.Layout).Select(p => $"[WARN] {p}"));
+            return (res.Ok, res.Sheets, lines, $"Party test passed: {FormatCount(res.Steps.Count, "step", "steps")}, room {res.Code} ({res.DurationMs} ms)", res.Error);
         });
     }
 
-    /// <summary>Runs something that ends in a page of frames, and shows the page where the TV picture is.</summary>
+    /// <summary>Runs a simulation command that produces contact-sheet frames and renders the first page in the viewport.</summary>
     private async Task RunIntoViewportAsync(string busyText, Func<string, Task<(bool Ok, List<string> Pages, IEnumerable<string> Lines, string Done, string? Error)>> work)
     {
         if (_isBusy) return;
@@ -677,7 +708,8 @@ public partial class MainWindow : Window
             SimLogBox.Text = string.Join(Environment.NewLine, lines);
             if (pages.Count > 0 && File.Exists(pages[0]))
             {
-                SimViewportImage.Source = LoadBitmapNoLock(pages[0]);
+                var firstPage = pages[0];
+                SimViewportImage.Source = await Task.Run(() => LoadBitmapNoLock(firstPage));
                 SimPlaceholderText.Visibility = Visibility.Collapsed;
                 SimTelemetryText.Text = $"Contact sheet  |  1920x1080{(pages.Count > 1 ? $"  |  page 1 of {pages.Count}" : string.Empty)}";
             }
@@ -752,7 +784,7 @@ public partial class MainWindow : Window
                 {
                     AppendDeviceLog($"[SSDP] Found Roku at {d.Ip}:{d.Port} ({d.Server})");
                 }
-                StatusText.Text = $"Discovered {res.Devices.Count} Roku device(s) on LAN";
+                StatusText.Text = $"Discovered {FormatCount(res.Devices.Count, "Roku device", "Roku devices")} on LAN";
             }
         }
         catch (Exception ex)
@@ -892,7 +924,7 @@ public partial class MainWindow : Window
             var res = await _bridge.CaptureDeviceScreenshotAsync(check.NormalizedHost, outPath, pass, devPort);
             if (res.Ok && File.Exists(outPath))
             {
-                DeviceScreenshotImage.Source = LoadBitmapNoLock(outPath);
+                DeviceScreenshotImage.Source = await Task.Run(() => LoadBitmapNoLock(outPath));
                 DeviceScreenshotHint.Visibility = Visibility.Collapsed;
                 AppendDeviceLog($"[SCREENSHOT] {res.Message}");
                 StatusText.Text = res.Message;
@@ -1027,11 +1059,10 @@ public partial class MainWindow : Window
     private void CopyMcpConfigBtn_Click(object sender, RoutedEventArgs e)
     {
         RefreshMcpConfigText();
-        var label = (sender as Button)?.Content?.ToString() ?? "MCP config";
         try
         {
             Clipboard.SetText(McpConfigBox.Text);
-            McpCopyStatus.Text = $"Copied JSON configuration ({label}) to clipboard.";
+            McpCopyStatus.Text = "Copied MCP JSON configuration to clipboard.";
             StatusText.Text = "Copied RokuKit MCP JSON config to clipboard";
         }
         catch (System.Runtime.InteropServices.ExternalException ex)

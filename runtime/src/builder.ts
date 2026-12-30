@@ -235,7 +235,7 @@ export async function buildChannel(options: BuildOptions): Promise<BuildResult> 
         durationMs: Date.now() - started,
         diagnostics,
         warnings,
-        error: `BrighterScript compilation failed with ${compileErrors.length} error(s)`,
+        error: `BrighterScript compilation failed with ${compileErrors.length} ${compileErrors.length === 1 ? "error" : "errors"}`,
       };
     }
 
