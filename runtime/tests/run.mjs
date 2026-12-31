@@ -196,7 +196,7 @@ async function startMockRokuServers(expectedUser, expectedPass) {
           const m = bodyStr.match(/name="app_name"\r\n\r\n([^\r\n]+)/);
           received.packagedAppName = m ? m[1] : "";
           res.writeHead(200, { "Content-Type": "text/html" });
-          res.end('<html><body><a href="pkgs/demo_signed.pkg">demo_signed.pkg</a></body></html>');
+          res.end('<html><body><a href="pkgs//demo_signed.pkg">demo_signed.pkg</a></body></html>');
           return;
         }
         if (url === "/pkgs/demo_signed.pkg") {

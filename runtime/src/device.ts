@@ -1049,7 +1049,7 @@ export async function packageChannelOnDevice(options: {
     if (!linkMatch) {
       throw new Error("Device did not return a downloadable signed .pkg link");
     }
-    const pkgPath = linkMatch[1].startsWith("/") ? linkMatch[1] : `/${linkMatch[1]}`;
+    const pkgPath = `/${linkMatch[1].replace(/^\/+/, "").replace(/\/{2,}/g, "/")}`;
     if (!/^\/pkgs\/[A-Za-z0-9._-]+\.pkg$/.test(pkgPath) || pkgPath.includes("..")) {
       throw new Error("Device returned an unexpected package download path");
     }
