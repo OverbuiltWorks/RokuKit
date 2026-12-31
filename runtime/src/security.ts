@@ -13,6 +13,7 @@ export interface PrivacyLeakHit {
 // Directories skipped by scanners. These are only skipped at the project ROOT; nested directories with
 // the same names (e.g. images/bin/) are always scanned because BrighterScript globs will package them.
 const IGNORED_ROOT_DIRS = new Set([".git", "node_modules", ".staging", "dist", "bin", "obj", ".rokukit-tmp"]);
+const IGNORED_PRIVACY_ROOT_DIRS = new Set([...IGNORED_ROOT_DIRS, "tests", "test", "__tests__"]);
 const IGNORED_ANY_DEPTH_DIRS = new Set([".git", "node_modules"]);
 
 const TEXT_EXTENSIONS = new Set([
@@ -315,7 +316,7 @@ export function scanPrivacyLeaks(rootDir: string): PrivacyLeakHit[] {
         continue;
       }
       if (stat.isDirectory()) {
-        if (isIgnoredDir(entry.name, depth)) continue;
+        if (isIgnoredDir(entry.name, depth) || (depth === 0 && IGNORED_PRIVACY_ROOT_DIRS.has(entry.name.toLowerCase()))) continue;
         walk(fullPath, depth + 1);
         continue;
       }

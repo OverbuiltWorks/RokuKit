@@ -522,6 +522,10 @@ async function redTeamRound2Tests({ tmpRoot, mock, mockPassword }) {
     fs.writeFileSync(path.join(leakDir, "source", "f.brs"), 'm.password = "hunter2secret"\n');
     fs.writeFileSync(path.join(leakDir, "source", "bin", "g.brs"), 'aws = "AKIA' + "B".repeat(16) + '"\n');
     fs.writeFileSync(path.join(leakDir, ".env"), "API_TOKEN=abcdef123\n");
+    fs.mkdirSync(path.join(leakDir, "tests"), { recursive: true });
+    fs.writeFileSync(path.join(leakDir, "tests", "fixture.brs"), 'm.password = "fixture-secret-123"\n');
+    fs.mkdirSync(path.join(leakDir, "source", "tests"), { recursive: true });
+    fs.writeFileSync(path.join(leakDir, "source", "tests", "leaked.brs"), 'm.password = "shipped-secret-123"\n');
     const hits = runtime.scanPrivacyLeaks(leakDir);
     const byFile = (f) => hits.filter((h) => h.file === f).map((h) => h.rule);
     assert.ok(byFile("config.json").includes("windows-user-path"), JSON.stringify(hits));
@@ -532,6 +536,8 @@ async function redTeamRound2Tests({ tmpRoot, mock, mockPassword }) {
     assert.ok(byFile("source/e.brs").includes("cloud-token"));
     assert.ok(byFile("source/f.brs").includes("hardcoded-secret"));
     assert.ok(byFile("source/bin/g.brs").includes("cloud-token"), "nested bin/ must be scanned");
+    assert.ok(byFile("source/tests/leaked.brs").includes("hardcoded-secret"), "packaged source/tests/ must be scanned");
+    assert.deepEqual(byFile("tests/fixture.brs"), [], "root tests/ must be excluded from CERT-PRIVACY-LEAK");
     assert.ok(byFile(".env").includes("hardcoded-secret"));
     // No false positives on the clean sample or on benign code
     assert.deepEqual(runtime.scanPrivacyLeaks(SAMPLE_CHANNEL), []);

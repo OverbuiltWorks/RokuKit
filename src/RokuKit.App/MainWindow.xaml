@@ -698,8 +698,8 @@
                         <StackPanel>
                             <WrapPanel>
                                 <TextBlock Text="Dev password" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,8,6" />
-                                <PasswordBox x:Name="DevicePasswordBox" Width="140" Height="32" Margin="0,0,10,6" AutomationProperties.Name="Developer password" ToolTip="The password you chose when you turned on developer mode (user rokudev)." />
-                                <CheckBox x:Name="RememberPasswordBox" Content="Remember" VerticalAlignment="Center" Margin="0,0,16,6" Checked="RememberPasswordBox_Changed" Unchecked="RememberPasswordBox_Changed" ToolTip="Keeps the password for this Roku, encrypted by Windows for your user account. Saved after the Roku has accepted it." />
+                                <PasswordBox x:Name="DevicePasswordBox" Width="140" Height="32" Margin="0,0,10,6" LostFocus="DevicePasswordBox_LostFocus" AutomationProperties.Name="Developer password" ToolTip="The password you chose when you turned on developer mode (user rokudev)." />
+                                <CheckBox x:Name="RememberPasswordBox" Content="Remember" VerticalAlignment="Center" Margin="0,0,16,6" Checked="RememberPasswordBox_Changed" Unchecked="RememberPasswordBox_Changed" ToolTip="Keeps the password for this Roku, encrypted by Windows for your user account." />
                                 <Button x:Name="SideloadBtn" Content="Build &amp; Sideload" Style="{StaticResource PrimaryButtonStyle}" Height="32" Margin="0,0,8,6" Click="DeviceSideloadBtn_Click" ToolTip="Builds the channel as it is now, installs it and shows its log." />
                                 <Button Content="Deep Link..." Style="{StaticResource SecondaryButtonStyle}" Height="32" Margin="0,0,8,6" Click="DeviceDeepLinkBtn_Click" ToolTip="Open the sideloaded channel on the Roku with a contentId and mediaType." />
                                 <Button Content="Screenshot" Style="{StaticResource SecondaryButtonStyle}" Height="32" Margin="0,0,8,6" Click="DeviceScreenshotBtn_Click" />

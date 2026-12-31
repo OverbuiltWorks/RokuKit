@@ -260,13 +260,43 @@ public partial class MainWindow
         if (_loadingPassword || !IsLoaded) return;
         if (RememberPasswordBox.IsChecked == true)
         {
-            StatusText.Text = "The password is saved, encrypted for your Windows account, once the Roku has accepted it";
+            if (TryRememberCurrentPassword())
+            {
+                StatusText.Text = "Saved password, encrypted for your Windows account";
+            }
+            else
+            {
+                StatusText.Text = "Enter a password and LAN Roku IP to save it encrypted for your Windows account";
+            }
         }
-        else if (_store.ForgetDevPassword(_host))
+        else
         {
-            SaveSettings();
-            StatusText.Text = "The saved password was deleted";
+            var host = DeviceHostBox.Text.Trim();
+            if (_store.ForgetDevPassword(_host) | (host != _host && _store.ForgetDevPassword(host)))
+            {
+                SaveSettings();
+                StatusText.Text = "The saved password was deleted";
+            }
         }
+    }
+
+    private void DevicePasswordBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingPassword || !IsLoaded || RememberPasswordBox.IsChecked != true) return;
+        TryRememberCurrentPassword();
+    }
+
+    private bool TryRememberCurrentPassword()
+    {
+        var password = DevicePasswordBox.Password;
+        if (password.Length == 0) return false;
+        var check = LanHostValidator.Validate(DeviceHostBox.Text.Trim());
+        if (!check.IsAllowed || check.NormalizedHost is not { } host) return false;
+        _host = host;
+        if (_store.ReadDevPassword(host) == password) return true;
+        _store.RememberDevPassword(host, password);
+        SaveSettings();
+        return true;
     }
 
     /// <summary>Called when the Roku took the password, so a typing error is never remembered.</summary>

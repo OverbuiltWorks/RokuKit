@@ -1594,6 +1594,14 @@ await test("frame pieces: exactly the changed places, up to the edges", async ()
   assert.deepEqual([...packRects(b, [[199, 99, 1, 1], [0, 0, 1, 1]])], [1, 2, 3, 255, 9, 9, 9, 255]);
 });
 
+await test("roDeviceInfo: SetMessagePort / GetMessagePort and event toggles work in the simulator", async () => {
+  const dir = makeChannel("deviceinfo-port", 'sub init()\n di = CreateObject("roDeviceInfo")\n p = CreateObject("roMessagePort")\n di.SetMessagePort(p)\n ok1 = (di.GetMessagePort() <> invalid)\n ok2 = di.EnableLinkStatusEvent(true) and di.EnableAppFocusEvent(true)\n di.SetMessagePort(invalid)\n ok3 = (di.GetMessagePort() = invalid)\n m.top.findNode("out").text = ok1.toStr() + ":" + ok2.toStr() + ":" + ok3.toStr()\nend sub\n');
+  await live(dir, {}, async (tv) => {
+    const tree = (await tv.info({ tree: true })).tree;
+    assert.equal(textOf(tree, "out"), "true:true:true");
+  });
+});
+
 await Promise.all(Array.from({ length: 4 }, async () => { for (let next; (next = queue.shift()); ) await runOne(...next); }));
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`\nSummary: ${passed}/${passed + failures.length} live tests passed`);

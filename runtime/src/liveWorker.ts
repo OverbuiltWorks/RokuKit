@@ -92,25 +92,29 @@ async function run(): Promise<void> {
     },
   };
 
-  const wrap = (name: string, methods: any[]) => {
-    const make = BrsObjects.get(name);
-    BrsObjects.set(name, (...a: any[]) => {
-      const o = make(...a);
-      o.appendMethods(methods);
-      return o;
-    });
-  };
-  wrap("rodeviceinfo", [
-    fn("GetModel", "", () => data.model),
-    fn("GetUIResolution", "", () => data.ui),
-    fn("GetDisplaySize", "", () => ({ w: data.ui.width, h: data.ui.height })),
-    fn("GetDisplayMode", "", () => "1080p"),
-    fn("GetIPAddrs", "", () => ({ eth1: data.ip })),
-    fn("GetConnectionInfo", "", () => ({ type: "WiFiConnection", name: "eth1", ip: data.ip, gateway: data.ip })),
-    fn("GetLinkStatus", "", () => true),
-    fn("EnableLinkStatusEvent", "b", () => true),
-    fn("CanDecodeVideo", "o", () => ({ result: true })),
-  ]);
+  const makeDeviceInfo = BrsObjects.get("rodeviceinfo");
+  BrsObjects.set("rodeviceinfo", (...a: any[]) => {
+    const o = makeDeviceInfo(...a);
+    let port: MessagePortObject | null = null;
+    o.appendMethods([
+      fn("GetModel", "", () => data.model),
+      fn("GetUIResolution", "", () => data.ui),
+      fn("GetDisplaySize", "", () => ({ w: data.ui.width, h: data.ui.height })),
+      fn("GetDisplayMode", "", () => "1080p"),
+      fn("GetIPAddrs", "", () => ({ eth1: data.ip })),
+      fn("GetConnectionInfo", "", () => ({ type: "WiFiConnection", name: "eth1", ip: data.ip, gateway: data.ip })),
+      fn("GetLinkStatus", "", () => true),
+      fn("EnableLinkStatusEvent", "b", () => true),
+      fn("EnableAppFocusEvent", "b", () => true),
+      fn("EnableScreensaverExitedEvent", "b", () => true),
+      fn("EnableAudioGuideChangedEvent", "b", () => true),
+      fn("EnableCodecCapChangedEvent", "b", () => true),
+      fn("CanDecodeVideo", "o", () => ({ result: true })),
+      fn("SetMessagePort", "d", (_, p) => void (port = p instanceof MessagePortObject ? p : null)),
+      fn("GetMessagePort", "", () => port ?? invalid),
+    ]);
+    return o;
+  });
   extendBrsObjects([
     ["roMessagePort", () => new MessagePortObject(world)],
     ["roSGScreen", () => graph.screenObject()],
